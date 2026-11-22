@@ -434,11 +434,17 @@ Build and run the core service:
 
 ```bash
 make docker-core-build
-docker run --rm -p 127.0.0.1:8765:8765 --read-only --tmpfs /tmp watermarks-remover
+docker run --rm --platform linux/amd64 -p 127.0.0.1:8765:8765 \
+  --read-only --tmpfs /tmp watermarks-remover
 # any CLI stays runnable by overriding the command:
-docker run --rm -v "$(pwd):/data" watermarks-remover \
+docker run --rm --platform linux/amd64 -v "$(pwd):/data" watermarks-remover \
   /app/scripts/clean_file.py /data/notes.md -o /data/notes.cleaned.md
 ```
+
+The core build defaults to `linux/amd64` even on ARM hosts because the pinned
+`c2patool` release publishes a prebuilt Linux x86_64 binary only. Set
+`DOCKER_PLATFORM` only when the image also supplies a matching native
+`c2patool` build; otherwise `/capabilities` would silently lose C2PA tooling.
 
 Whole-infra bring-up:
 

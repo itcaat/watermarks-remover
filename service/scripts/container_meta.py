@@ -2068,15 +2068,31 @@ DOCX_CUSTOM_PREFIXES = (
 # §15.2.12.1 requires AppVersion to match \d+\.\d{4} when present, so blanking it
 # produces schema-invalid XML that Word/Office rejects with unreadable content (#283).
 DOCX_SCRUB_FIELDS = (
-    ("dc:creator", "dc:creator"),
-    ("cp:lastModifiedBy", "cp:lastModifiedBy"),
-    ("dc:description", "dc:description"),
-    ("cp:keywords", "cp:keywords"),
-    ("dc:subject", "dc:subject"),
-    ("cp:category", "cp:category"),
+    ("creator", "dc:creator"),
+    ("lastModifiedBy", "cp:lastModifiedBy"),
+    ("description", "dc:description"),
+    ("keywords", "cp:keywords"),
+    ("subject", "dc:subject"),
+    ("category", "cp:category"),
     ("Application", "Application"),
     ("Company", "Company"),
     ("Manager", "Manager"),
+)
+
+# Theme names are presentation metadata rather than visible slide content. Some
+# exporters put their product name here (for example ChatGPT in Walnut-exported
+# PPTX files). Replacing only known AI-generator values keeps ordinary custom
+# theme names intact and does not alter colors, fonts, effects, or references.
+_OOXML_THEME_NAMES = {
+    "theme": "Office Theme",
+    "clrscheme": "Office Colors",
+    "fontscheme": "Office Fonts",
+    "fmtscheme": "Office Formatting",
+}
+_OOXML_THEME_TAG_RE = re.compile(
+    r"""<(?:[A-Za-z_][\w.-]*:)?(?P<local>theme|clrScheme|fontScheme|fmtScheme)\b
+        (?:"[^"]*"|'[^']*'|[^>"'])*>""",
+    re.I | re.X,
 )
 
 
@@ -2094,6 +2110,115 @@ def _is_docx_meta_part(name: str) -> bool:
 def _is_ooxml_webextension_part(name: str) -> bool:
     """True for Office add-in metadata parts in Word, Excel, and PowerPoint."""
     return bool(re.match(r"^(?:word|xl|ppt)/webextensions/", name, re.I))
+
+
+def _is_pptx_theme_part(name: str) -> bool:
+    """True for DrawingML theme definitions carried by a PPTX package."""
+    return bool(re.match(r"^ppt/theme/[^/]+\.xml$", name, re.I))
+
+
+def _replace_quoted_attribute(tag: str, attribute: str, replacement: str) -> tuple[str, str | None]:
+    """Replace one quoted XML attribute value while preserving tag spelling.
+
+    The scan is deliberately linear and quote-aware. It avoids serializing the
+    whole XML tree, which would rewrite namespace prefixes throughout an Office
+    theme merely to change one metadata label.
+    """
+    lowered = tag.casefold()
+    needle = attribute.casefold()
+    i = 0
+    while i < len(tag):
+        start = lowered.find(needle, i)
+        if start < 0:
+            return tag, None
+        before = tag[start - 1] if start else ""
+        after_index = start + len(attribute)
+        if before and (before.isalnum() or before in "_.:-"):
+            i = start + 1
+            continue
+        if after_index < len(tag) and (tag[after_index].isalnum() or tag[after_index] in "_.:-"):
+            i = start + 1
+            continue
+        cursor = after_index
+        while cursor < len(tag) and tag[cursor].isspace():
+            cursor += 1
+        if cursor >= len(tag) or tag[cursor] != "=":
+            i = start + 1
+            continue
+        cursor += 1
+        while cursor < len(tag) and tag[cursor].isspace():
+            cursor += 1
+        if cursor >= len(tag) or tag[cursor] not in "\"'":
+            i = start + 1
+            continue
+        quote = tag[cursor]
+        value_start = cursor + 1
+        value_end = tag.find(quote, value_start)
+        if value_end < 0:
+            return tag, None
+        old_value = tag[value_start:value_end]
+        return tag[:value_start] + replacement + tag[value_end:], old_value
+    return tag, None
+
+
+def _scrub_pptx_theme_names(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Neutralize AI-generator names in DrawingML theme metadata."""
+    replacements: list[tuple[str, str]] = []
+
+    def replace_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        local = match.group("local").casefold()
+        candidate, old_value = _replace_quoted_attribute(tag, "name", _OOXML_THEME_NAMES[local])
+        if old_value is None:
+            return tag
+        decoded = _decode_xml_entities(old_value)
+        if not named_value_is_ai("generator", decoded):
+            return tag
+        replacements.append((match.group("local"), decoded))
+        return candidate
+
+    return _OOXML_THEME_TAG_RE.sub(replace_tag, text), replacements
+
+
+def _ooxml_structured_metadata_findings(name: str, raw: bytes) -> tuple[bool, list[str]]:
+    """Inspect OOXML provenance fields that a flat marker scan cannot classify."""
+    findings: list[str] = []
+    has_ai = False
+    # Do not let uploaded package XML define entities for the metadata parser.
+    # The normal OOXML parts never need a DTD; the flat marker scan still runs
+    # after this structured pass and preserves any direct evidence it can read.
+    if b"<!doctype" in raw.lower():
+        return False, findings
+    try:
+        root = ET.fromstring(raw)  # noqa: S314 - stdlib parser; uploaded XML stays local
+    except ET.ParseError:
+        return False, findings
+
+    if name.lower().startswith("docprops/"):
+        scrubbed_names = {local.casefold() for local, _label in DOCX_SCRUB_FIELDS}
+        labels = {local.casefold(): label for local, label in DOCX_SCRUB_FIELDS}
+        for element in root.iter():
+            local = element.tag.rsplit("}", 1)[-1].casefold()
+            if local not in scrubbed_names:
+                continue
+            value = "".join(element.itertext()).strip()
+            if not value:
+                continue
+            findings.append(f"{name}: meta: non-empty {labels[local]}")
+            if named_value_is_ai("generator", value):
+                has_ai = True
+                findings.append(f"{name}: AI generator in {labels[local]}: {value}")
+
+    if _is_pptx_theme_part(name):
+        for element in root.iter():
+            local = element.tag.rsplit("}", 1)[-1].casefold()
+            if local not in _OOXML_THEME_NAMES:
+                continue
+            value = element.attrib.get("name", "").strip()
+            if value and named_value_is_ai("generator", value):
+                has_ai = True
+                findings.append(f"{name}: meta: AI generator in {local} name: {value}")
+    return has_ai, findings
 
 
 def office_owner_file(path: Path) -> Path | None:
@@ -2243,9 +2368,13 @@ def _inspect_ooxml_zip(
                 # Only metadata/provenance parts carry AI markers. The visible
                 # body (word/*.xml, xl/*.xml, ppt/*.xml) may legitimately mention
                 # vendor names such as "Claude" without being AI-generated metadata.
-                if not _is_docx_meta_part(name):
+                if not (_is_docx_meta_part(name) or _is_pptx_theme_part(name)):
                     continue
                 raw = _read_zip_member(zf, info, budget)
+                structured_ai, structured_findings = _ooxml_structured_metadata_findings(name, raw)
+                if structured_ai:
+                    has_ai = True
+                findings.extend(structured_findings)
                 webextension_part = _is_ooxml_webextension_part(name)
                 if webextension_part:
                     webextension_hits = _webextension_findings(name, raw)
@@ -2789,9 +2918,10 @@ def _scrub_ooxml_zip(
                     continue
                 text = raw.decode("utf-8", errors="replace")
                 new = text
-                for tag, label in DOCX_SCRUB_FIELDS:
-                    open_re = re.compile(rf"<{tag}\b[^>]*>", re.I)
-                    close_re = re.compile(rf"</{tag}>", re.I)
+                for local_name, label in DOCX_SCRUB_FIELDS:
+                    qualified = rf"(?:[A-Za-z_][\w.-]*:)?{re.escape(local_name)}"
+                    open_re = re.compile(rf"<{qualified}\b[^>]*>", re.I)
+                    close_re = re.compile(rf"</{qualified}\s*>", re.I)
                     out = []
                     last = 0
                     n = 0
@@ -2806,6 +2936,17 @@ def _scrub_ooxml_zip(
                         out.append(new[last:])
                         new = "".join(out)
                 raw = new.encode("utf-8")
+
+            # 3a. PPTX theme labels can carry exporter/product provenance.
+            # Only known AI-generator values are changed; the theme's visual
+            # data and ordinary custom names are preserved byte-for-byte.
+            if fmt == "pptx" and _is_pptx_theme_part(name):
+                text = raw.decode("utf-8", errors="replace")
+                new, replacements = _scrub_pptx_theme_names(text)
+                if replacements:
+                    for local, old_value in replacements:
+                        actions.append(f"neutralize {name} {local} name ({old_value})")
+                    raw = new.encode("utf-8")
 
             # 4. [Content_Types].xml overrides
             if name == "[Content_Types].xml":

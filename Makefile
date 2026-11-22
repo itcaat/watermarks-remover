@@ -10,6 +10,10 @@
 
 SCRIPTS := service/scripts
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
+# The pinned c2patool release publishes a Linux x86_64 binary only. Keep the
+# core image internally consistent on ARM hosts; override after adding a native
+# c2patool build stage for another platform.
+DOCKER_PLATFORM ?= linux/amd64
 
 # Rewrite backend defaults: DeepSeek (cross-model, non-origin). Override with
 # e.g. `make REWRITE_MODEL=<m> REWRITE_BASE_URL=http://127.0.0.1:8000 REWRITE_ALLOW_REMOTE= bench-full`.
@@ -114,7 +118,7 @@ docker-markdiffusion-help:
 
 # Core HTTP service (text + file/image metadata cleaning).
 docker-core-build:
-	docker build -f service/Dockerfile -t watermarks-remover service/
+	docker build --platform $(DOCKER_PLATFORM) -f service/Dockerfile -t watermarks-remover service/
 
 docker-core-help:
 	docker run --rm watermarks-remover /app/scripts/server.py --help

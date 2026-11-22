@@ -118,5 +118,11 @@ def test_no_recipe_line_swallows_the_next_target() -> None:
     )
 
 
+def test_core_docker_build_defaults_to_c2patool_compatible_platform() -> None:
+    result = _dry_run("docker-core-build")
+    assert result.returncode == 0, result.stderr
+    assert "docker build --platform linux/amd64" in result.stdout
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__]))

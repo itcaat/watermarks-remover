@@ -194,6 +194,46 @@ def _create_synthetic_pptx(
     return buf.getvalue()
 
 
+def _create_walnut_pptx(*, theme_name: str = "ChatGPT") -> bytes:
+    """Reproduce Walnut's namespace choices and ChatGPT theme labels."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "docProps/core.xml",
+            """<?xml version="1.0" encoding="utf-8"?>
+<coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/"
+ xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties">
+ <dc:creator>Walnut Exporter</dc:creator>
+ <lastModifiedBy>Walnut Exporter</lastModifiedBy>
+ <dc:title>Presentation</dc:title>
+</coreProperties>""",
+        )
+        zf.writestr(
+            "docProps/app.xml",
+            """<?xml version="1.0" encoding="utf-8"?>
+<ap:Properties xmlns:ap="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+ <ap:Application>Walnut Exporter</ap:Application>
+ <ap:PresentationFormat>Converted Presentation</ap:PresentationFormat>
+</ap:Properties>""",
+        )
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr(
+            "ppt/theme/theme1.xml",
+            f"""<?xml version="1.0" encoding="utf-8"?>
+<a:theme name="{theme_name}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+ <a:themeElements>
+  <a:clrScheme name='{theme_name}'><a:dk1><a:srgbClr val="000000"/></a:dk1></a:clrScheme>
+  <a:fontScheme name=""><a:majorFont/><a:minorFont/></a:fontScheme>
+  <a:fmtScheme name="{theme_name}"><a:fillStyleLst/></a:fmtScheme>
+ </a:themeElements>
+</a:theme>""",
+        )
+    return buf.getvalue()
+
+
 def test_xlsx_detection_and_classification(tmp_path):
     xlsx_bytes = _create_synthetic_xlsx()
     assert detect_container_format(Path("sheet.xlsx")) == "xlsx"
@@ -300,6 +340,52 @@ def test_pptx_inspect_and_clean():
         slide_xml = zf.read("ppt/slides/slide1.xml").decode("utf-8")
         assert "\u200d" not in slide_xml
         assert "<a:t>SlideTitle</a:t>" in slide_xml
+
+
+def test_pptx_walnut_namespaced_metadata_and_chatgpt_theme_are_cleaned():
+    pptx_bytes = _create_walnut_pptx()
+
+    _has_c2pa, has_ai, findings, _details = inspect_pptx(pptx_bytes)
+    assert has_ai is True
+    assert any("non-empty Application" in finding for finding in findings)
+    assert any("AI generator in theme name: ChatGPT" in finding for finding in findings)
+    assert any("AI generator in clrscheme name: ChatGPT" in finding for finding in findings)
+    assert any("AI generator in fmtscheme name: ChatGPT" in finding for finding in findings)
+    assert all(
+        classify_finding_confidence(finding) == "probable"
+        for finding in findings
+        if "AI generator in" in finding
+    )
+
+    cleaned, actions = clean_pptx(pptx_bytes)
+    assert any("field Application" in action for action in actions)
+    assert any("field cp:lastModifiedBy" in action for action in actions)
+    assert sum("neutralize ppt/theme/theme1.xml" in action for action in actions) == 3
+
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as zf:
+        core = zf.read("docProps/core.xml").decode("utf-8")
+        app = zf.read("docProps/app.xml").decode("utf-8")
+        theme = zf.read("ppt/theme/theme1.xml").decode("utf-8")
+    assert "Walnut Exporter" not in core
+    assert "Walnut Exporter" not in app
+    assert "ChatGPT" not in theme
+    assert 'name="Office Theme"' in theme
+    assert "name='Office Colors'" in theme
+    assert 'name="Office Formatting"' in theme
+
+    _has_c2pa_after, has_ai_after, findings_after, _details = inspect_pptx(cleaned)
+    assert has_ai_after is False
+    assert not any("theme" in finding for finding in findings_after)
+    assert not any("non-empty Application" in finding for finding in findings_after)
+
+
+def test_pptx_benign_custom_theme_names_are_preserved():
+    pptx_bytes = _create_walnut_pptx(theme_name="Northwind Corporate")
+    cleaned, actions = clean_pptx(pptx_bytes)
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as zf:
+        theme = zf.read("ppt/theme/theme1.xml").decode("utf-8")
+    assert theme.count("Northwind Corporate") == 3
+    assert not any("neutralize ppt/theme" in action for action in actions)
 
 
 def test_docx_embedded_media_cleaning():

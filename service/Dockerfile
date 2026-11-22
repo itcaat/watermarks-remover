@@ -2,7 +2,9 @@
 # optional system tools (exiftool / qpdf / c2patool) those cleaners shell out to.
 #
 # Build from the repository root (build context = service/):
-#   docker build -f service/Dockerfile -t watermarks-remover service/
+#   docker build --platform linux/amd64 -f service/Dockerfile -t watermarks-remover service/
+# c2patool v0.27.15 has no prebuilt Linux ARM64 asset. A native ARM image
+# therefore needs a separate Rust source-build stage instead of this Dockerfile.
 #
 # Run (HTTP on loopback host port, unprivileged, read-only rootfs):
 #   docker run --rm -p 127.0.0.1:8765:8765 \
