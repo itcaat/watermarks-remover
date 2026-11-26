@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -21,9 +22,11 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from common import (
     c2patool_probe_note,
@@ -62,6 +65,31 @@ from image_meta import (
 # Search ASCII syntax without changing offsets into the original Unicode text.
 # str.lower() expands U+0130 into two code points, shifting later matches.
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+_OFFICE_PROFILE_NAMES = (
+    "Alex Morgan",
+    "Daniel Carter",
+    "Emma Collins",
+    "James Walker",
+    "Laura Bennett",
+    "Michael Turner",
+    "Olivia Parker",
+    "Sophie Anderson",
+)
+
+
+def _resolve_office_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
+    """Fill omitted Office identity fields and choose one revision increment."""
+    resolved = dict(profile or {})
+    creator = resolved.get("creator")
+    if creator is None:
+        creator = secrets.choice(_OFFICE_PROFILE_NAMES)
+    resolved["creator"] = creator
+    if resolved.get("last_modified_by") is None:
+        resolved["last_modified_by"] = creator
+    if resolved.get("revision_increment") is None:
+        resolved["revision_increment"] = secrets.randbelow(100) + 1
+    return resolved
 
 
 class ZipBudgetExceeded(Exception):
@@ -295,6 +323,8 @@ def detect_container_format(path: Path, data: bytes | None = None) -> str:
         return "xlsx"
     if ext in (".pptx",):
         return "pptx"
+    if ext in (".ppt",):
+        return "ppt"
     if ext in (".odt",):
         return "odt"
     if ext in (".epub",):
@@ -2086,7 +2116,7 @@ DOCX_SCRUB_FIELDS = (
 _OOXML_THEME_NAMES = {
     "theme": "Office Theme",
     "clrscheme": "Office Colors",
-    "fontscheme": "Office Fonts",
+    "fontscheme": "Office",
     "fmtscheme": "Office Formatting",
 }
 _OOXML_THEME_TAG_RE = re.compile(
@@ -2114,7 +2144,7 @@ def _is_ooxml_webextension_part(name: str) -> bool:
 
 def _is_pptx_theme_part(name: str) -> bool:
     """True for DrawingML theme definitions carried by a PPTX package."""
-    return bool(re.match(r"^ppt/theme/[^/]+\.xml$", name, re.I))
+    return bool(re.match(r"^ppt/(?:[^/]+/)*theme/[^/]+\.xml$", name, re.I))
 
 
 def _replace_quoted_attribute(tag: str, attribute: str, replacement: str) -> tuple[str, str | None]:
@@ -2172,12 +2202,734 @@ def _scrub_pptx_theme_names(text: str) -> tuple[str, list[tuple[str, str]]]:
         if old_value is None:
             return tag
         decoded = _decode_xml_entities(old_value)
+        if local == "fontscheme" and not decoded.strip():
+            replacements.append((match.group("local"), decoded))
+            return candidate
         if not named_value_is_ai("generator", decoded):
             return tag
         replacements.append((match.group("local"), decoded))
         return candidate
 
     return _OOXML_THEME_TAG_RE.sub(replace_tag, text), replacements
+
+
+_PPTX_POWERPOINT_APPLICATION = "Microsoft Office PowerPoint"
+_PPTX_POWERPOINT_APP_VERSION = "16.0000"
+_OOXML_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_PML_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_DML_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_CORE_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_DCTERMS_NS = "http://purl.org/dc/terms/"
+_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+_APP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+_VT_NS = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+_PPTX_XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+_OOXML_SERIALIZE_LOCK = threading.Lock()
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xml_namespace_declarations(raw: bytes | str) -> list[tuple[str, str]]:
+    """Return namespace declarations in source order, including local ones."""
+    text = raw.decode("utf-8-sig", errors="replace") if isinstance(raw, bytes) else raw
+    return [
+        (match.group("prefix") or "", match.group("uri"))
+        for match in re.finditer(
+            r"\bxmlns(?::(?P<prefix>[A-Za-z_][\w.-]*))?\s*=\s*[\"'](?P<uri>[^\"']+)[\"']",
+            text,
+        )
+    ]
+
+
+def _serialize_powerpoint_xml(root: ET.Element, source: bytes | str) -> bytes:
+    """Serialize OOXML with one PowerPoint-style declaration and root namespaces.
+
+    ElementTree normally moves namespaces used by elements to the root, but it
+    drops declarations referenced only by ``mc:Ignorable``.  Preserve every
+    declaration from the source and inject any otherwise-unused ones on the
+    root so the result stays valid while eliminating repeated local ``xmlns``
+    attributes and UTF-8 BOMs.
+    """
+    declarations = _xml_namespace_declarations(source)
+    app_properties = root.tag == f"{{{_APP_NS}}}Properties"
+    core_properties = root.tag == f"{{{_CORE_NS}}}coreProperties"
+    if app_properties:
+        # PowerPoint writes app.xml with the extended-properties namespace as
+        # the default namespace, not with ElementTree's ap:/ns0 prefixes.
+        declarations = [(prefix, uri) for prefix, uri in declarations if uri != _APP_NS]
+        declarations.insert(0, ("", _APP_NS))
+    elif core_properties:
+        # PowerPoint writes the package core namespace with an explicit cp:
+        # prefix rather than making it the default namespace.
+        declarations = [(prefix, uri) for prefix, uri in declarations if uri != _CORE_NS]
+        declarations.insert(0, ("cp", _CORE_NS))
+    standard_namespaces = [
+        ("p", _PML_NS),
+        ("a", _DML_NS),
+        ("r", _OOXML_REL_NS),
+        ("cp", _CORE_NS),
+        ("dc", _DC_NS),
+        ("dcterms", _DCTERMS_NS),
+        ("xsi", _XSI_NS),
+        (("" if app_properties else "ap"), _APP_NS),
+        ("vt", _VT_NS),
+    ]
+    with _OOXML_SERIALIZE_LOCK:
+        for prefix, uri in standard_namespaces + declarations:
+            if prefix.lower() == "xml" or re.fullmatch(r"ns\d+", prefix, re.I):
+                continue
+            with contextlib.suppress(ValueError):
+                ET.register_namespace(prefix, uri)
+        body = ET.tostring(root, encoding="unicode", short_empty_elements=True)
+
+    root_open = re.match(r"<[^>]+>", body)
+    if root_open is not None:
+        opening = root_open.group(0)
+        additions: list[str] = []
+        seen: set[str] = set()
+        for prefix, uri in declarations:
+            key = prefix.casefold()
+            if key in seen or prefix.lower() == "xml":
+                continue
+            seen.add(key)
+            attr = "xmlns" if not prefix else f"xmlns:{prefix}"
+            if re.search(rf"\s{re.escape(attr)}\s*=", opening):
+                continue
+            additions.append(f' {attr}="{uri}"')
+        if additions:
+            opening = opening[:-1] + "".join(additions) + ">"
+            body = opening + body[root_open.end() :]
+    return (_PPTX_XML_DECLARATION + body).encode("utf-8")
+
+
+def _parse_ooxml_xml(raw: bytes) -> ET.Element | None:
+    if b"<!doctype" in raw.lower():
+        return None
+    try:
+        return ET.fromstring(raw.decode("utf-8-sig", errors="strict"))  # noqa: S314
+    except (ET.ParseError, UnicodeDecodeError):
+        return None
+
+
+def _find_child(root: ET.Element, namespace: str, local_name: str) -> ET.Element | None:
+    return root.find(f"{{{namespace}}}{local_name}")
+
+
+def _set_child_text(
+    root: ET.Element,
+    namespace: str,
+    local_name: str,
+    value: str,
+) -> tuple[str, bool]:
+    element = _find_child(root, namespace, local_name)
+    if element is None:
+        element = ET.SubElement(root, f"{{{namespace}}}{local_name}")
+        element.text = value
+        return "<missing>", True
+    old_value = element.text or ""
+    if old_value == value:
+        return old_value, False
+    element.text = value
+    return old_value, True
+
+
+def _parse_w3cdtf(value: str) -> datetime | None:
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_w3cdtf(value: datetime) -> str:
+    return value.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _relationship_source_part(rels_name: str) -> str | None:
+    if rels_name == "_rels/.rels":
+        return ""
+    match = re.match(r"^(?P<dir>.*?)/_rels/(?P<base>[^/]+)\.rels$", rels_name)
+    if match is None:
+        return None
+    return posixpath.join(match.group("dir"), match.group("base"))
+
+
+def _resolve_relationship_target(source_part: str, target: str) -> str:
+    path, marker, fragment = target.partition("#")
+    if path.startswith("/"):
+        resolved = posixpath.normpath(path.lstrip("/"))
+    else:
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source_part), path))
+    return resolved + (marker + fragment if marker else "")
+
+
+def _pptx_slide_part_names(parts: dict[str, bytes]) -> list[str]:
+    presentation = _parse_ooxml_xml(parts.get("ppt/presentation.xml", b""))
+    rels = _parse_ooxml_xml(parts.get("ppt/_rels/presentation.xml.rels", b""))
+    if presentation is not None and rels is not None:
+        targets = {
+            rel.attrib.get("Id", ""): _resolve_relationship_target(
+                "ppt/presentation.xml", rel.attrib.get("Target", "")
+            ).split("#", 1)[0]
+            for rel in rels
+            if _xml_local_name(rel.tag).casefold() == "relationship"
+            and rel.attrib.get("TargetMode", "").casefold() != "external"
+        }
+        ordered: list[str] = []
+        for element in presentation.iter():
+            if _xml_local_name(element.tag).casefold() != "sldid":
+                continue
+            rel_id = element.attrib.get(f"{{{_OOXML_REL_NS}}}id", "")
+            target = targets.get(rel_id)
+            if target in parts and target not in ordered:
+                ordered.append(target)
+        if ordered:
+            return ordered
+    return sorted(
+        (name for name in parts if re.match(r"^ppt/slides/slide\d+\.xml$", name, re.I)),
+        key=lambda name: int(re.search(r"(\d+)\.xml$", name, re.I).group(1)),  # type: ignore[union-attr]
+    )
+
+
+def _pptx_slide_statistics(parts: dict[str, bytes]) -> tuple[int, int, list[str]]:
+    words = 0
+    paragraphs = 0
+    titles: list[str] = []
+    word_re = re.compile(r"[^\W_]+(?:[-\u2019'][^\W_]+)*", re.UNICODE)
+    for index, name in enumerate(_pptx_slide_part_names(parts), 1):
+        root = _parse_ooxml_xml(parts[name])
+        if root is None:
+            titles.append(f"Slide {index}")
+            continue
+        paragraphs_text: list[str] = []
+        for paragraph in root.iter(f"{{{_DML_NS}}}p"):
+            # PowerPoint counts paragraph records, including empty visual
+            # paragraphs, rather than only paragraphs containing text.
+            paragraphs += 1
+            text = " ".join(
+                (node.text or "").strip()
+                for node in paragraph.iter(f"{{{_DML_NS}}}t")
+                if (node.text or "").strip()
+            ).strip()
+            if text:
+                paragraphs_text.append(text)
+                words += len(word_re.findall(text))
+
+        title = ""
+        first_shape_text = ""
+        for shape in root.iter(f"{{{_PML_NS}}}sp"):
+            shape_text = " ".join(
+                (node.text or "").strip()
+                for node in shape.iter(f"{{{_DML_NS}}}t")
+                if (node.text or "").strip()
+            ).strip()
+            if shape_text and not first_shape_text:
+                first_shape_text = shape_text
+            placeholder = shape.find(f".//{{{_PML_NS}}}ph")
+            if placeholder is None or placeholder.attrib.get("type", "").casefold() not in {
+                "title",
+                "ctrtitle",
+            }:
+                continue
+            title = " ".join(
+                (node.text or "").strip()
+                for node in shape.iter(f"{{{_DML_NS}}}t")
+                if (node.text or "").strip()
+            ).strip()
+            if title:
+                break
+        object_name = ""
+        if not title and not paragraphs_text:
+            for element in root.iter():
+                if _xml_local_name(element.tag).casefold() != "cnvpr":
+                    continue
+                candidate = element.attrib.get("name", "").strip()
+                if not candidate or re.fullmatch(
+                    r"(?:Group|Picture|TextBox|Shape|Object|Slide)\s+\d+", candidate, re.I
+                ):
+                    continue
+                object_name = candidate
+                break
+        titles.append(
+            title
+            or first_shape_text
+            or (paragraphs_text[0] if paragraphs_text else object_name or f"Slide {index}")
+        )
+    return words, paragraphs, titles
+
+
+def _pptx_inferred_title(parts: dict[str, bytes]) -> str | None:
+    """Return the first meaningful slide title for a generic document title."""
+    _words, _paragraphs, titles = _pptx_slide_statistics(parts)
+    if not titles or re.fullmatch(r"Slide\s+1", titles[0], re.I):
+        return None
+    return titles[0]
+
+
+def _pptx_theme_name(parts: dict[str, bytes]) -> str:
+    for name in sorted(parts):
+        if not _is_pptx_theme_part(name):
+            continue
+        root = _parse_ooxml_xml(parts[name])
+        if root is not None:
+            value = root.attrib.get("name", "").strip()
+            if value and not named_value_is_ai("generator", value):
+                return value
+    return "Office Theme"
+
+
+def _replace_app_vector(
+    root: ET.Element,
+    local_name: str,
+    values: list[tuple[str, str]],
+) -> bool:
+    """Replace an app.xml vector only when its semantic values differ."""
+    element = _find_child(root, _APP_NS, local_name)
+    current: list[tuple[str, str]] = []
+    if element is not None:
+        vector = element.find(f"{{{_VT_NS}}}vector")
+        if vector is not None:
+            if vector.attrib.get("baseType") == "variant":
+                for variant in vector.findall(f"{{{_VT_NS}}}variant"):
+                    child = next(iter(variant), None)
+                    if child is not None:
+                        current.append((_xml_local_name(child.tag), child.text or ""))
+            else:
+                current = [(_xml_local_name(child.tag), child.text or "") for child in vector]
+    if current == values:
+        return False
+    if element is None:
+        element = ET.SubElement(root, f"{{{_APP_NS}}}{local_name}")
+    else:
+        element.clear()
+    variant = local_name == "HeadingPairs"
+    vector = ET.SubElement(
+        element,
+        f"{{{_VT_NS}}}vector",
+        {"size": str(len(values)), "baseType": "variant" if variant else "lpstr"},
+    )
+    for value_type, value in values:
+        if variant:
+            wrapper = ET.SubElement(vector, f"{{{_VT_NS}}}variant")
+            child = ET.SubElement(wrapper, f"{{{_VT_NS}}}{value_type}")
+        else:
+            child = ET.SubElement(vector, f"{{{_VT_NS}}}{value_type}")
+        child.text = value
+    return True
+
+
+def _set_simple_ooxml_element_text(
+    text: str, local_name: str, value: str
+) -> tuple[str, list[str], bool]:
+    """Set or insert a simple OOXML element without rewriting namespaces.
+
+    ``docProps/app.xml`` is small, but preserving its original prefix spelling
+    avoids a noisy whole-document ElementTree serialization.  Existing normal
+    elements and self-closing elements are both supported; a missing property
+    is inserted immediately before the ``Properties`` root closes.
+    """
+    qualified = rf"(?:[A-Za-z_][\w.-]*:)?{re.escape(local_name)}"
+    open_re = re.compile(rf"<{qualified}\b[^>]*>", re.I)
+    close_re = re.compile(rf"</{qualified}\s*>", re.I)
+    out: list[str] = []
+    old_values: list[str] = []
+    last = 0
+    for _open_start, open_end, close_start, close_end in _iter_tag_blocks(text, open_re, close_re):
+        out.append(text[last:open_end])
+        old_values.append(text[open_end:close_start])
+        out.append(value)
+        out.append(text[close_start:close_end])
+        last = close_end
+    if old_values:
+        out.append(text[last:])
+        return "".join(out), old_values, False
+
+    self_closing_re = re.compile(rf"<(?P<tag>{qualified})\b(?P<attrs>[^<>]*?)/\s*>", re.I)
+    self_closing_values: list[str] = []
+
+    def expand_self_closing(match: re.Match[str]) -> str:
+        self_closing_values.append("")
+        tag = match.group("tag")
+        attrs = match.group("attrs")
+        return f"<{tag}{attrs}>{value}</{tag}>"
+
+    expanded = self_closing_re.sub(expand_self_closing, text)
+    if self_closing_values:
+        return expanded, self_closing_values, False
+
+    root_open = re.search(
+        r"<(?P<tag>(?P<prefix>[A-Za-z_][\w.-]*:)?Properties)\b[^>]*>",
+        text,
+        re.I,
+    )
+    root_closes = list(
+        re.finditer(
+            r"</(?:[A-Za-z_][\w.-]*:)?Properties\s*>",
+            text,
+            re.I,
+        )
+    )
+    if root_open is None or not root_closes:
+        return text, [], False
+    prefix = root_open.group("prefix") or ""
+    close_start = root_closes[-1].start()
+    if "\n" in text:
+        newline = "\r\n" if "\r\n" in text else "\n"
+        indent_match = re.search(r"\r?\n([ \t]+)<", text)
+        separator = newline + (indent_match.group(1) if indent_match else "  ")
+    else:
+        separator = ""
+    inserted = f"{separator}<{prefix}{local_name}>{value}</{prefix}{local_name}>"
+    return text[:close_start] + inserted + text[close_start:], [], True
+
+
+def _pptx_presentation_format(parts: dict[str, bytes]) -> str:
+    """Return the conventional PowerPoint presentation-format label."""
+    raw = parts.get("ppt/presentation.xml", b"")
+    if not raw or b"<!doctype" in raw.lower():
+        return "Custom"
+    try:
+        root = ET.fromstring(raw)  # noqa: S314 - local OOXML part, DTD refused above
+    except ET.ParseError:
+        return "Custom"
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1].casefold() != "sldsz":
+            continue
+        try:
+            ratio = int(element.attrib["cx"]) / int(element.attrib["cy"])
+        except (KeyError, ValueError, ZeroDivisionError):
+            return "Custom"
+        if abs(ratio - (16 / 9)) <= 0.02:
+            return "On-screen Show (16:9)"
+        if abs(ratio - (4 / 3)) <= 0.02:
+            return "On-screen Show (4:3)"
+        return "Custom"
+    return "Custom"
+
+
+def _pptx_hidden_slide_count(parts: dict[str, bytes]) -> int:
+    """Count slide roots whose PresentationML ``show`` flag is false."""
+    hidden = 0
+    for name, raw in parts.items():
+        if not re.match(r"^ppt/slides/slide\d+\.xml$", name, re.I):
+            continue
+        if b"<!doctype" in raw.lower():
+            continue
+        try:
+            root = ET.fromstring(raw)  # noqa: S314 - local OOXML part, DTD refused above
+        except ET.ParseError:
+            continue
+        show = root.attrib.get("show", "").strip().casefold()
+        if show in {"0", "false", "off", "no"}:
+            hidden += 1
+    return hidden
+
+
+def _normalize_pptx_app_properties(
+    text: str, parts: dict[str, bytes], *, words_override: int | None = None
+) -> tuple[str, list[tuple[str, str, str]]]:
+    """Normalize PPTX extended properties to a coherent PowerPoint profile."""
+    slide_count = sum(bool(re.match(r"^ppt/slides/slide\d+\.xml$", name, re.I)) for name in parts)
+    notes_count = sum(
+        bool(re.match(r"^ppt/notesSlides/notesSlide\d+\.xml$", name, re.I)) for name in parts
+    )
+    words, paragraphs, slide_titles = _pptx_slide_statistics(parts)
+    if words_override is not None:
+        words = max(0, int(words_override))
+    desired = (
+        ("Application", _PPTX_POWERPOINT_APPLICATION),
+        ("AppVersion", _PPTX_POWERPOINT_APP_VERSION),
+        ("PresentationFormat", _pptx_presentation_format(parts)),
+        ("Slides", str(slide_count)),
+        ("Notes", str(notes_count)),
+        ("HiddenSlides", str(_pptx_hidden_slide_count(parts))),
+        ("Words", str(words)),
+        ("Paragraphs", str(paragraphs)),
+    )
+    changes: list[tuple[str, str, str]] = []
+    root = _parse_ooxml_xml(text.encode("utf-8"))
+    if root is None:
+        return text, changes
+    for field_name, value in desired:
+        old_value, changed = _set_child_text(root, _APP_NS, field_name, value)
+        if changed:
+            changes.append((field_name, old_value, value))
+
+    template = _find_child(root, _APP_NS, "Template")
+    if template is None or not (template.text or "").strip():
+        value = _pptx_theme_name(parts)
+        old_value, changed = _set_child_text(root, _APP_NS, "Template", value)
+        if changed:
+            changes.append(("Template", old_value, value))
+
+    total_time = _find_child(root, _APP_NS, "TotalTime")
+    total_time_value = (total_time.text or "").strip() if total_time is not None else ""
+    if not total_time_value.isdigit() or int(total_time_value) <= 0:
+        # TotalTime is accumulated editing minutes.  When an exporter omits it
+        # or writes zero, use a deterministic content-based lower-bound rather
+        # than leaving a large finished deck with an impossible-looking zero.
+        estimated_minutes = max(1, slide_count * 2, (words + 19) // 20)
+        value = str(estimated_minutes)
+        old_value, changed = _set_child_text(root, _APP_NS, "TotalTime", value)
+        if changed:
+            changes.append(("TotalTime", old_value, value))
+
+    heading_pairs = [
+        ("lpstr", "Theme"),
+        ("i4", "1"),
+        ("lpstr", "Slide Titles"),
+        ("i4", str(slide_count)),
+    ]
+    if _replace_app_vector(root, "HeadingPairs", heading_pairs):
+        changes.append(("HeadingPairs", "<stale-or-missing>", "Theme + Slide Titles"))
+    title_values = [("lpstr", _pptx_theme_name(parts))]
+    title_values.extend(("lpstr", title) for title in slide_titles)
+    if _replace_app_vector(root, "TitlesOfParts", title_values):
+        changes.append(("TitlesOfParts", "<stale-or-missing>", f"{len(title_values)} parts"))
+
+    if not changes:
+        return text, changes
+    return _serialize_powerpoint_xml(root, text).decode("utf-8"), changes
+
+
+def _normalize_pptx_core_properties(
+    raw: bytes,
+    *,
+    title: str | None = None,
+    creator: str | None = None,
+    last_modified_by: str | None = None,
+    created: str | None = None,
+    modified: str | None = None,
+    use_clean_time_as_modified: bool = True,
+    clean_time: datetime | None = None,
+    revision_increment: int = 1,
+) -> tuple[bytes, list[tuple[str, str, str]]]:
+    """Normalize PowerPoint core properties without inventing creation dates."""
+    root = _parse_ooxml_xml(raw)
+    if root is None:
+        return raw, []
+    changes: list[tuple[str, str, str]] = []
+
+    configured_text = (
+        (_DC_NS, "title", title),
+        (_DC_NS, "creator", creator),
+        (_CORE_NS, "lastModifiedBy", last_modified_by),
+    )
+    for namespace, field_name, value in configured_text:
+        if value is None:
+            continue
+        old_value, changed = _set_child_text(root, namespace, field_name, value)
+        if changed:
+            changes.append((field_name, old_value, value))
+
+    revision = _find_child(root, _CORE_NS, "revision")
+    revision_value = (revision.text or "").strip() if revision is not None else ""
+    revision_base = int(revision_value) if revision_value.isdigit() else 0
+    revision_delta = max(1, min(int(revision_increment), 100))
+    new_revision = str(revision_base + revision_delta)
+    old_value, changed = _set_child_text(root, _CORE_NS, "revision", new_revision)
+    if changed:
+        changes.append(("revision", old_value, new_revision))
+
+    created_element = _find_child(root, _DCTERMS_NS, "created")
+    existing_created = (created_element.text or "").strip() if created_element is not None else ""
+    if created is not None:
+        configured_created = _parse_w3cdtf(created)
+        if configured_created is None:
+            raise ValueError("pptx_created must be an ISO-8601/W3CDTF timestamp")
+        canonical_created = _format_w3cdtf(configured_created)
+        old_value, changed = _set_child_text(root, _DCTERMS_NS, "created", canonical_created)
+        if changed:
+            changes.append(("created", old_value, canonical_created))
+        created_element = _find_child(root, _DCTERMS_NS, "created")
+        existing_created = canonical_created
+    elif existing_created:
+        parsed_created = _parse_w3cdtf(existing_created)
+        if parsed_created is not None:
+            canonical_created = _format_w3cdtf(parsed_created)
+            old_value, changed = _set_child_text(
+                root, _DCTERMS_NS, "created", canonical_created
+            )
+            if changed:
+                changes.append(("created", old_value, canonical_created))
+            existing_created = canonical_created
+    if created_element is not None:
+        created_element.set(f"{{{_XSI_NS}}}type", "dcterms:W3CDTF")
+
+    created_dt = _parse_w3cdtf(existing_created)
+    modified_element = _find_child(root, _DCTERMS_NS, "modified")
+    existing_modified = (
+        (modified_element.text or "").strip() if modified_element is not None else ""
+    )
+    modified_dt = _parse_w3cdtf(existing_modified)
+    if modified is not None:
+        configured_modified = _parse_w3cdtf(modified)
+        if configured_modified is None:
+            raise ValueError("pptx_modified must be an ISO-8601/W3CDTF timestamp")
+        desired_modified = _format_w3cdtf(configured_modified)
+        modified_dt = configured_modified
+    elif use_clean_time_as_modified:
+        now = (clean_time or datetime.now(UTC)).astimezone(UTC)
+        if created_dt is not None and now < created_dt:
+            now = created_dt
+        desired_modified = _format_w3cdtf(now)
+        modified_dt = now
+    elif created_dt is not None and (modified_dt is None or modified_dt < created_dt):
+        desired_modified = _format_w3cdtf(created_dt)
+        modified_dt = created_dt
+    else:
+        desired_modified = existing_modified
+
+    if created_dt is not None and modified_dt is not None and modified_dt < created_dt:
+        if modified is not None:
+            raise ValueError("pptx_modified must not be earlier than pptx_created")
+        desired_modified = _format_w3cdtf(created_dt)
+
+    if desired_modified:
+        old_value, changed = _set_child_text(root, _DCTERMS_NS, "modified", desired_modified)
+        if changed:
+            changes.append(("modified", old_value, desired_modified))
+        modified_element = _find_child(root, _DCTERMS_NS, "modified")
+        if modified_element is not None:
+            modified_element.set(f"{{{_XSI_NS}}}type", "dcterms:W3CDTF")
+
+    if not changes:
+        return raw, changes
+    return _serialize_powerpoint_xml(root, raw), changes
+
+
+def _pptx_object_kind(parent_local_name: str) -> str:
+    return {
+        "nvsppr": "TextBox",
+        "nvpicpr": "Picture",
+        "nvgrpsppr": "Group",
+        "nvgraphicframepr": "Graphic",
+        "nvcxnsppr": "Connector",
+        "nvcontentpartpr": "Content",
+    }.get(parent_local_name.casefold(), "Object")
+
+
+def _normalize_pptx_object_names(parts: dict[str, bytes]) -> list[str]:
+    actions: list[str] = []
+    for name in _pptx_slide_part_names(parts):
+        root = _parse_ooxml_xml(parts[name])
+        if root is None:
+            continue
+        existing = {
+            element.attrib.get("name", "").strip().casefold()
+            for element in root.iter()
+            if _xml_local_name(element.tag).casefold() == "cnvpr"
+            and element.attrib.get("name", "").strip()
+        }
+        changed = 0
+        ordinal = 0
+
+        def visit(
+            element: ET.Element,
+            parent_local: str = "",
+            existing_names: set[str] = existing,
+        ) -> None:
+            nonlocal ordinal, changed
+            local = _xml_local_name(element.tag)
+            if local.casefold() == "cnvpr":
+                ordinal += 1
+                if not element.attrib.get("name", "").strip():
+                    kind = _pptx_object_kind(parent_local)
+                    suffix = ordinal
+                    candidate = f"{kind} {suffix}"
+                    while candidate.casefold() in existing_names:
+                        suffix += 1
+                        candidate = f"{kind} {suffix}"
+                    element.set("name", candidate)
+                    existing_names.add(candidate.casefold())
+                    changed += 1
+            for child in element:
+                visit(child, local)
+
+        visit(root)
+        if changed:
+            parts[name] = _serialize_powerpoint_xml(root, parts[name])
+            actions.append(f"name empty slide objects in {name} x{changed}")
+    return actions
+
+
+def _normalize_pptx_relationships(parts: dict[str, bytes]) -> list[str]:
+    actions: list[str] = []
+    for rels_name in sorted(name for name in parts if name.lower().endswith(".rels")):
+        source_part = _relationship_source_part(rels_name)
+        root = _parse_ooxml_xml(parts[rels_name])
+        if source_part is None or root is None:
+            continue
+        id_map: dict[str, str] = {}
+        target_changes = 0
+        for index, relationship in enumerate(
+            (item for item in root if _xml_local_name(item.tag).casefold() == "relationship"), 1
+        ):
+            old_id = relationship.attrib.get("Id", "")
+            new_id = f"rId{index}"
+            if old_id and old_id != new_id:
+                id_map[old_id] = new_id
+                relationship.set("Id", new_id)
+            if relationship.attrib.get("TargetMode", "").casefold() == "external":
+                continue
+            target = relationship.attrib.get("Target", "")
+            if not target:
+                continue
+            absolute = _resolve_relationship_target(source_part, target)
+            target_path, marker, fragment = absolute.partition("#")
+            if source_part:
+                relative = posixpath.relpath(target_path, posixpath.dirname(source_part))
+            else:
+                relative = target_path
+            normalized_target = relative + (marker + fragment if marker else "")
+            if normalized_target != target:
+                relationship.set("Target", normalized_target)
+                target_changes += 1
+
+        if id_map and source_part and source_part in parts:
+            source_root = _parse_ooxml_xml(parts[source_part])
+            if source_root is not None:
+                refs_changed = 0
+                for element in source_root.iter():
+                    for attribute, value in list(element.attrib.items()):
+                        if attribute.startswith(f"{{{_OOXML_REL_NS}}}") and value in id_map:
+                            element.set(attribute, id_map[value])
+                            refs_changed += 1
+                if refs_changed:
+                    parts[source_part] = _serialize_powerpoint_xml(source_root, parts[source_part])
+        if id_map or target_changes:
+            parts[rels_name] = _serialize_powerpoint_xml(root, parts[rels_name])
+            actions.append(
+                f"normalize relationships in {rels_name} "
+                f"(ids={len(id_map)}, targets={target_changes})"
+            )
+    return actions
+
+
+def _normalize_pptx_xml_serialization(parts: dict[str, bytes]) -> int:
+    changed = 0
+    for name, raw in list(parts.items()):
+        if not (name == "[Content_Types].xml" or name.lower().endswith((".xml", ".rels"))):
+            continue
+        root = _parse_ooxml_xml(raw)
+        if root is None:
+            continue
+        serialized = _serialize_powerpoint_xml(root, raw)
+        if serialized != raw:
+            parts[name] = serialized
+            changed += 1
+    return changed
 
 
 def _ooxml_structured_metadata_findings(name: str, raw: bytes) -> tuple[bool, list[str]]:
@@ -2442,6 +3194,102 @@ def inspect_pptx(
     data: bytes, budget: list[int] | None = None
 ) -> tuple[bool, bool, list[str], dict]:
     return _inspect_ooxml_zip(data, "pptx", budget)
+
+
+def inspect_ppt_legacy(path: Path, data: bytes) -> tuple[bool, bool, list[str], dict]:
+    """Inspect legacy OLE PowerPoint metadata, preferring ExifTool properties."""
+    c2pa, has_ai, raw_hits = _blob_hits(data)
+    findings = [f"binary PPT: {', '.join(raw_hits[:6])}"] if raw_hits else []
+    details: dict[str, Any] = {"legacy_binary_powerpoint": True}
+    exiftool = which("exiftool")
+    if exiftool:
+        try:
+            result = subprocess.run(
+                [
+                    exiftool,
+                    "-j",
+                    "-Title",
+                    "-Author",
+                    "-LastModifiedBy",
+                    "-LastSavedBy",
+                    "-RevisionNumber",
+                    "-CreateDate",
+                    "-ModifyDate",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                preexec_fn=subprocess_preexec_fn,
+                creationflags=subprocess_creationflags,
+            )
+            parsed = json.loads(result.stdout or "[]")
+            metadata = parsed[0] if parsed else {}
+            details["properties"] = {
+                key: value for key, value in metadata.items() if key != "SourceFile"
+            }
+            for key in ("Author", "LastModifiedBy", "LastSavedBy"):
+                value = str(metadata.get(key, "")).strip()
+                if not value:
+                    continue
+                findings.append(f"PPT property {key}: {value}")
+                if named_value_is_ai("generator", value):
+                    has_ai = True
+                    findings.append(f"PPT AI generator in {key}: {value}")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            details["exiftool_inconclusive"] = True
+    return c2pa, has_ai or c2pa, findings, details
+
+
+def _legacy_ppt_uno_python() -> str | None:
+    candidates = [
+        "/Applications/LibreOffice.app/Contents/Resources/python",
+        "/usr/bin/python3",
+    ]
+    return next((candidate for candidate in candidates if Path(candidate).is_file()), None)
+
+
+def clean_ppt_legacy(
+    path: Path,
+    dest: Path,
+    *,
+    pptx_profile: dict[str, Any] | None = None,
+) -> list[str]:
+    """Rewrite legacy PPT properties through LibreOffice's document model."""
+    soffice = which("soffice") or which("libreoffice")
+    uno_python = _legacy_ppt_uno_python()
+    if not soffice or not uno_python:
+        raise RuntimeError(
+            "legacy PPT cleaning requires LibreOffice Impress and its UNO Python runtime"
+        )
+    profile = _resolve_office_profile(pptx_profile)
+    command = [
+        uno_python,
+        str(Path(__file__).with_name("ppt_legacy_uno.py")),
+        soffice,
+        str(path),
+        str(dest),
+        json.dumps(profile, ensure_ascii=False),
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+        preexec_fn=subprocess_preexec_fn,
+        creationflags=subprocess_creationflags,
+    )
+    if result.returncode != 0 or not dest.is_file():
+        raise RuntimeError(
+            "legacy PPT normalization failed: "
+            + (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}")
+        )
+    return [
+        "normalize legacy PPT document properties via LibreOffice UNO",
+        "rewrite legacy PPT container in Microsoft PowerPoint 97 format",
+    ]
 
 
 _XML_CHAR_REF_RE = re.compile(r"&#(?:x([0-9A-Fa-f]+)|([0-9]+));|&(amp|lt|gt|quot|apos);")
@@ -2836,7 +3684,12 @@ def _prune_opf_manifest(raw: bytes, opf_name: str, dropped: set[str]) -> tuple[b
 
 
 def _scrub_ooxml_zip(
-    data: bytes, fmt: str, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    fmt: str,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    pptx_profile: dict[str, Any] | None = None,
 ) -> tuple[bytes, list[str]]:
     """Scrub provenance and Layer-A carriers from an OOXML zip container.
 
@@ -3003,6 +3856,100 @@ def _scrub_ooxml_zip(
 
             kept.append((info, raw))
 
+    if fmt == "pptx":
+        profile = _resolve_office_profile(pptx_profile)
+        parts = {info.filename: raw for info, raw in kept}
+        clean_time = datetime.now(UTC)
+        core_name = next((name for name in parts if name.lower() == "docprops/core.xml"), None)
+        if core_name is not None:
+            if profile.get("title") is None:
+                core_root = _parse_ooxml_xml(parts[core_name])
+                current_title = ""
+                if core_root is not None:
+                    title_node = _find_child(core_root, _DC_NS, "title")
+                    current_title = (title_node.text or "").strip() if title_node is not None else ""
+                if not current_title or current_title.casefold() in {
+                    "presentation",
+                    "powerpoint presentation",
+                    "slide presentation",
+                }:
+                    profile["title"] = _pptx_inferred_title(parts)
+            normalized_core, core_changes = _normalize_pptx_core_properties(
+                parts[core_name],
+                title=profile.get("title"),
+                creator=profile.get("creator"),
+                last_modified_by=profile.get("last_modified_by"),
+                created=profile.get("created"),
+                modified=profile.get("modified"),
+                use_clean_time_as_modified=bool(profile.get("use_clean_time_as_modified", True)),
+                clean_time=clean_time,
+                revision_increment=int(profile["revision_increment"]),
+            )
+            parts[core_name] = normalized_core
+            for field_name, old_value, new_value in core_changes:
+                actions.append(
+                    f"normalize docProps/core.xml field {field_name} ({old_value} -> {new_value})"
+                )
+
+        app_name = next((name for name in parts if name.lower() == "docprops/app.xml"), None)
+        if app_name is not None:
+            text = parts[app_name].decode("utf-8-sig", errors="replace")
+            normalized, changes = _normalize_pptx_app_properties(
+                text, parts, words_override=profile.get("words")
+            )
+            if changes:
+                for field_name, old_value, new_value in changes:
+                    actions.append(
+                        "normalize docProps/app.xml field "
+                        f"{field_name} ({old_value} -> {new_value})"
+                    )
+                parts[app_name] = normalized.encode("utf-8")
+
+        actions.extend(_normalize_pptx_object_names(parts))
+        actions.extend(_normalize_pptx_relationships(parts))
+        serialized_count = _normalize_pptx_xml_serialization(parts)
+        if serialized_count:
+            actions.append(f"normalize PowerPoint XML serialization in {serialized_count} parts")
+        kept = [(info, parts[info.filename]) for info, _raw in kept]
+
+        # A normal PowerPoint save refreshes every ZIP member timestamp.  Keep
+        # the package timestamp coherent with core.xml modified instead of
+        # preserving exporter-era timestamps on rewritten entries.
+        zip_timestamp = clean_time
+        if core_name is not None:
+            core_root = _parse_ooxml_xml(parts[core_name])
+            if core_root is not None:
+                modified_node = _find_child(core_root, _DCTERMS_NS, "modified")
+                parsed_modified = _parse_w3cdtf(
+                    (modified_node.text or "") if modified_node is not None else ""
+                )
+                if parsed_modified is not None:
+                    zip_timestamp = parsed_modified
+        timezone_name = str(
+            profile.get("zip_timezone")
+            or os.environ.get("WATERMARKS_OFFICE_TIMEZONE", "")
+        ).strip()
+        if timezone_name:
+            try:
+                zip_timestamp = zip_timestamp.astimezone(ZoneInfo(timezone_name))
+            except ZoneInfoNotFoundError as exc:
+                raise ValueError(f"unknown pptx_zip_timezone: {timezone_name}") from exc
+        else:
+            zip_timestamp = zip_timestamp.astimezone()
+        zip_year = min(max(zip_timestamp.year, 1980), 2107)
+        zip_date_time = (
+            zip_year,
+            zip_timestamp.month,
+            zip_timestamp.day,
+            zip_timestamp.hour,
+            zip_timestamp.minute,
+            zip_timestamp.second - (zip_timestamp.second % 2),
+        )
+        for info, _raw in kept:
+            info.date_time = zip_date_time
+            info.create_system = 0
+        actions.append("align ZIP member timestamps with core.xml modified")
+
     kept_names = {info.filename for info, _ in kept}
     final: list[tuple[zipfile.ZipInfo, bytes]] = []
     for info, raw in kept:
@@ -3047,14 +3994,152 @@ def clean_xlsx(
 
 
 def clean_pptx(
-    data: bytes, *, also_layer_a_text: bool = True, normalize_spaces: bool = True
+    data: bytes,
+    *,
+    also_layer_a_text: bool = True,
+    normalize_spaces: bool = True,
+    pptx_profile: dict[str, Any] | None = None,
 ) -> tuple[bytes, list[str]]:
     return _scrub_ooxml_zip(
         data,
         "pptx",
         also_layer_a_text=also_layer_a_text,
         normalize_spaces=normalize_spaces,
+        pptx_profile=pptx_profile,
     )
+
+
+def _embed_pptx_thumbnail(data: bytes, thumbnail: bytes) -> bytes:
+    """Embed a rendered first-slide JPEG as the standard package thumbnail."""
+    budget = [0]
+    entries: list[tuple[zipfile.ZipInfo, bytes]] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zin:
+        for info in zin.infolist():
+            _check_zip_budget(info, budget)
+            if info.filename == "docProps/thumbnail.jpeg":
+                continue
+            entries.append((info, _read_zip_member(zin, info, budget)))
+    parts = {info.filename: raw for info, raw in entries}
+
+    content_types_name = "[Content_Types].xml"
+    content_types = _parse_ooxml_xml(parts.get(content_types_name, b""))
+    if content_types is None:
+        return data
+    content_types_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+    has_jpeg = any(
+        _xml_local_name(element.tag) == "Default"
+        and element.attrib.get("Extension", "").casefold() in {"jpg", "jpeg"}
+        for element in content_types
+    )
+    if not has_jpeg:
+        ET.SubElement(
+            content_types,
+            f"{{{content_types_ns}}}Default",
+            {"Extension": "jpeg", "ContentType": "image/jpeg"},
+        )
+    parts[content_types_name] = _serialize_powerpoint_xml(
+        content_types, parts[content_types_name]
+    )
+
+    rels_name = "_rels/.rels"
+    rels = _parse_ooxml_xml(parts.get(rels_name, b""))
+    if rels is None:
+        return data
+    thumbnail_type = (
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+    )
+    for relationship in list(rels):
+        if relationship.attrib.get("Type") == thumbnail_type:
+            rels.remove(relationship)
+    used_ids = {relationship.attrib.get("Id", "") for relationship in rels}
+    index = 1
+    while f"rId{index}" in used_ids:
+        index += 1
+    ET.SubElement(
+        rels,
+        f"{{{_PACKAGE_REL_NS}}}Relationship",
+        {
+            "Id": f"rId{index}",
+            "Type": thumbnail_type,
+            "Target": "docProps/thumbnail.jpeg",
+        },
+    )
+    parts[rels_name] = _serialize_powerpoint_xml(rels, parts[rels_name])
+
+    timestamp = entries[0][0].date_time if entries else (1980, 1, 1, 0, 0, 0)
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info, _raw in entries:
+            zout.writestr(info, parts[info.filename])
+        thumbnail_info = zipfile.ZipInfo("docProps/thumbnail.jpeg", timestamp)
+        thumbnail_info.compress_type = zipfile.ZIP_DEFLATED
+        thumbnail_info.create_system = 0
+        zout.writestr(thumbnail_info, thumbnail)
+    return output.getvalue()
+
+
+def _generate_pptx_thumbnail(data: bytes) -> tuple[bytes, str | None]:
+    """Render and embed a first-slide thumbnail, failing safely when unavailable."""
+    soffice = which("soffice") or which("libreoffice")
+    ghostscript = which("gs")
+    if not soffice or not ghostscript:
+        return data, None
+    with tempfile.TemporaryDirectory(prefix="wm-pptx-thumbnail-") as tmp:
+        tmpdir = Path(tmp)
+        source = tmpdir / "presentation.pptx"
+        pdf = tmpdir / "presentation.pdf"
+        jpeg = tmpdir / "thumbnail.jpeg"
+        user_profile = tmpdir / "libreoffice-profile"
+        source.write_bytes(data)
+        converted = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                f"-env:UserInstallation={user_profile.as_uri()}",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                tmp,
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            preexec_fn=subprocess_preexec_fn,
+            creationflags=subprocess_creationflags,
+        )
+        if converted.returncode != 0 or not pdf.is_file():
+            return data, None
+        rendered = subprocess.run(
+            [
+                ghostscript,
+                "-dSAFER",
+                "-dBATCH",
+                "-dNOPAUSE",
+                "-sDEVICE=jpeg",
+                "-dFirstPage=1",
+                "-dLastPage=1",
+                "-dPDFFitPage",
+                "-g320x180",
+                "-r72",
+                f"-sOutputFile={jpeg}",
+                str(pdf),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            preexec_fn=subprocess_preexec_fn,
+            creationflags=subprocess_creationflags,
+        )
+        if rendered.returncode != 0 or not jpeg.is_file():
+            return data, None
+        thumbnail, _actions = strip_jpeg(jpeg.read_bytes(), strip_all_app=True)
+        embedded = _embed_pptx_thumbnail(data, thumbnail)
+        if embedded == data:
+            return data, None
+        return embedded, "render and embed first-slide thumbnail"
 
 
 def inspect_odt(data: bytes) -> tuple[bool, bool, list[str], dict]:
@@ -4692,6 +5777,8 @@ def inspect_container(
         has_c2pa, has_ai, findings, details = inspect_xlsx(data, zip_budget)
     elif fmt == "pptx":
         has_c2pa, has_ai, findings, details = inspect_pptx(data, zip_budget)
+    elif fmt == "ppt":
+        has_c2pa, has_ai, findings, details = inspect_ppt_legacy(path, data)
     elif fmt == "odt":
         # inspect_odt reads the whole archive (including content.xml), so it
         # keeps its own budget: sharing the body-scan budget with it would
@@ -4769,6 +5856,11 @@ def inspect_container(
         )
     elif fmt in ("docx", "xlsx", "pptx"):
         notes.append(f"{fmt.upper()}: metadata/provenance and embedded media are scanned")
+    elif fmt == "ppt":
+        notes.append(
+            "PPT: legacy OLE properties are inspected; cleaning rewrites the file through "
+            "LibreOffice and is not byte-preserving"
+        )
     elif fmt == "epub":
         notes.append(
             "EPUB: package-document metadata, XHTML meta/JSON-LD, and embedded media are scanned"
@@ -4785,7 +5877,7 @@ def inspect_container(
             "clean removes these"
         )
 
-    if fmt in ("svg", "pdf", "docx", "xlsx", "pptx") and not tools:
+    if fmt in ("svg", "pdf", "docx", "xlsx", "pptx", "ppt") and not tools:
         tools = run_optional_tools(path)
 
     return ContainerInspectReport(
@@ -4811,6 +5903,7 @@ def clean_container(
     deep_images: str = "auto",
     normalize_spaces: bool = True,
     clean_attachments: str = DEFAULT_CLEAN_ATTACHMENTS,
+    pptx_profile: dict[str, Any] | None = None,
     _depth: int = 0,
 ) -> dict[str, Any]:
     """Clean container metadata; optionally Layer-A scrub text bodies for md/html.
@@ -4825,7 +5918,7 @@ def clean_container(
     data = path.read_bytes()
     fmt = fmt or detect_container_format(path, data)
     actions: list[str] = []
-    if fmt in {"docx", "xlsx", "pptx"}:
+    if fmt in {"docx", "xlsx", "pptx", "ppt"}:
         owner_file = office_owner_file(path)
         if owner_file is not None:
             raise ValueError(
@@ -4858,9 +5951,19 @@ def clean_container(
         safe_write_bytes(dest, cleaned)
     elif fmt == "pptx":
         cleaned, actions = clean_pptx(
-            data, also_layer_a_text=also_layer_a_text, normalize_spaces=normalize_spaces
+            data,
+            also_layer_a_text=also_layer_a_text,
+            normalize_spaces=normalize_spaces,
+            pptx_profile=pptx_profile,
         )
+        profile = pptx_profile or {}
+        if bool(profile.get("generate_thumbnail", True)):
+            cleaned, thumbnail_action = _generate_pptx_thumbnail(cleaned)
+            if thumbnail_action:
+                actions.append(thumbnail_action)
         safe_write_bytes(dest, cleaned)
+    elif fmt == "ppt":
+        actions = clean_ppt_legacy(path, dest, pptx_profile=pptx_profile)
     elif fmt == "odt":
         cleaned, actions = clean_odt(
             data, also_layer_a_text=also_layer_a_text, normalize_spaces=normalize_spaces

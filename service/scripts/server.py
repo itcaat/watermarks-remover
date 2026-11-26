@@ -117,6 +117,15 @@ ALLOWED_CLEAN_OPTIONS = {
     "clean_attachments": str,
     "style": str,
     "strategy": str,
+    "pptx_title": str,
+    "pptx_creator": str,
+    "pptx_last_modified_by": str,
+    "pptx_created": str,
+    "pptx_modified": str,
+    "pptx_use_clean_time_as_modified": bool,
+    "pptx_generate_thumbnail": bool,
+    "pptx_zip_timezone": str,
+    "pptx_words": int,
 }
 
 # Default Layer B strategy loaded from the strategy config file (overridable by
@@ -1395,6 +1404,19 @@ def _clean_payload(data: bytes, name: str, options: dict[str, Any]) -> dict[str,
                 deep_images=str(options.get("deep_images", "auto")),
                 clean_attachments=str(options.get("clean_attachments", DEFAULT_CLEAN_ATTACHMENTS)),
                 normalize_spaces=bool(options.get("normalize_spaces", True)),
+                pptx_profile={
+                    "title": options.get("pptx_title"),
+                    "creator": options.get("pptx_creator"),
+                    "last_modified_by": options.get("pptx_last_modified_by"),
+                    "created": options.get("pptx_created"),
+                    "modified": options.get("pptx_modified"),
+                    "use_clean_time_as_modified": options.get(
+                        "pptx_use_clean_time_as_modified", True
+                    ),
+                    "generate_thumbnail": options.get("pptx_generate_thumbnail", True),
+                    "zip_timezone": options.get("pptx_zip_timezone"),
+                    "words": options.get("pptx_words"),
+                },
             )
             cleaned_bytes = dest.read_bytes()
             report = {"kind": "container", **result}

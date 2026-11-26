@@ -1,11 +1,14 @@
 """Tests for native stdlib XLSX and PPTX container metadata & Layer A text scrubbing."""
 
+# ruff: noqa: S314 -- fixtures are local, fixed OOXML strings used by parser tests.
+
 from __future__ import annotations
 
 import io
 import sys
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "service" / "scripts"
@@ -197,6 +200,14 @@ def _create_synthetic_pptx(
 def _create_walnut_pptx(*, theme_name: str = "ChatGPT") -> bytes:
     """Reproduce Walnut's namespace choices and ChatGPT theme labels."""
     buf = io.BytesIO()
+    theme_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<a:theme name="{theme_name}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+ <a:themeElements>
+  <a:clrScheme name='{theme_name}'><a:dk1><a:srgbClr val="000000"/></a:dk1></a:clrScheme>
+  <a:fontScheme name=""><a:majorFont/><a:minorFont/></a:fontScheme>
+  <a:fmtScheme name="{theme_name}"><a:fillStyleLst/></a:fmtScheme>
+ </a:themeElements>
+</a:theme>"""
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "docProps/core.xml",
@@ -214,23 +225,98 @@ def _create_walnut_pptx(*, theme_name: str = "ChatGPT") -> bytes:
 <ap:Properties xmlns:ap="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
  <ap:Application>Walnut Exporter</ap:Application>
  <ap:PresentationFormat>Converted Presentation</ap:PresentationFormat>
+ <ap:Slides>0</ap:Slides>
+ <ap:Notes>0</ap:Notes>
+ <ap:HiddenSlides>0</ap:HiddenSlides>
 </ap:Properties>""",
         )
         zf.writestr(
             "ppt/presentation.xml",
-            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+            """<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+ <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>""",
         )
         zf.writestr(
-            "ppt/theme/theme1.xml",
-            f"""<?xml version="1.0" encoding="utf-8"?>
-<a:theme name="{theme_name}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
- <a:themeElements>
-  <a:clrScheme name='{theme_name}'><a:dk1><a:srgbClr val="000000"/></a:dk1></a:clrScheme>
-  <a:fontScheme name=""><a:majorFont/><a:minorFont/></a:fontScheme>
-  <a:fmtScheme name="{theme_name}"><a:fillStyleLst/></a:fmtScheme>
- </a:themeElements>
-</a:theme>""",
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
         )
+        zf.writestr(
+            "ppt/slides/slide2.xml",
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" show="0"/>',
+        )
+        zf.writestr("ppt/notesSlides/notesSlide1.xml", "<p:notes/>")
+        zf.writestr("ppt/notesSlides/notesSlide2.xml", "<p:notes/>")
+        zf.writestr("ppt/theme/theme1.xml", theme_xml)
+        zf.writestr("ppt/slideMasters/theme/theme2.xml", theme_xml)
+        zf.writestr("ppt/notesMasters/theme/theme3.xml", theme_xml)
+    return buf.getvalue()
+
+
+def _create_profile_v2_pptx() -> bytes:
+    """PPTX with stale stats, absolute rels, repeated namespaces, and blank names."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "docProps/core.xml",
+            """\ufeff<?xml version="1.0" encoding="utf-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+ <dc:title>Real deck</dc:title><dc:creator>ChatGPT</dc:creator><cp:lastModifiedBy>Walnut Exporter</cp:lastModifiedBy>
+ <dcterms:created xsi:type="dcterms:W3CDTF">2024-02-03T10:00:00Z</dcterms:created>
+ <dcterms:modified xsi:type="dcterms:W3CDTF">2024-02-02T10:00:00Z</dcterms:modified>
+</cp:coreProperties>""",
+        )
+        zf.writestr(
+            "docProps/app.xml",
+            """<?xml version="1.0" encoding="utf-8"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+ <Application>Walnut Exporter</Application><Template>Custom Template</Template><TotalTime>7</TotalTime>
+ <Words>0</Words><Paragraphs>0</Paragraphs><Slides>0</Slides>
+</Properties>""",
+        )
+        zf.writestr(
+            "ppt/presentation.xml",
+            """<?xml version="1.0" encoding="utf-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <p:sldIdLst><p:sldId id="256" r:id="deckSlideA"/><p:sldId id="257" r:id="deckSlideB"/></p:sldIdLst>
+ <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>""",
+        )
+        zf.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="deckSlideA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide1.xml"/>
+ <Relationship Id="deckSlideB" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide2.xml"/>
+</Relationships>""",
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            """\ufeff<?xml version="1.0" encoding="utf-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>
+ <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/></p:grpSpPr>
+ <p:pic><p:nvPicPr><p:cNvPr id="8" name=""><a:extLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:ext uri="creation"><a16:creationId xmlns:a16="http://schemas.microsoft.com/office/drawing/2014/main" id="{KEEP-ME}"/></a:ext></a:extLst></p:cNvPr><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="imageOld"/></p:blipFill><p:spPr/></p:pic>
+ <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title box"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/><a:lstStyle xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Economic Functions</a:t></a:r></a:p></p:txBody></p:sp>
+ <p:sp><p:nvSpPr><p:cNvPr id="3" name=""/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Income and consumption</a:t></a:r><a:endParaRPr><a:hlinkClick xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="hyperOld"/></a:endParaRPr></a:p></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sld>""",
+        )
+        zf.writestr(
+            "ppt/slides/_rels/slide1.xml.rels",
+            """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Id="layoutOld" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="/ppt/slideLayouts/slideLayout1.xml"/>
+ <Relationship Id="imageOld" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/ppt/media/image1.png"/>
+ <Relationship Id="hyperOld" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.test/quiz" TargetMode="External"/>
+</Relationships>""",
+        )
+        zf.writestr(
+            "ppt/slides/slide2.xml",
+            """<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>
+ <p:sp><p:nvSpPr><p:cNvPr id="4" name=""/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Quiz</a:t></a:r></a:p></p:txBody></p:sp>
+ <p:sp><p:nvSpPr><p:cNvPr id="5" name=""/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Choose one answer</a:t></a:r></a:p></p:txBody></p:sp>
+</p:spTree></p:cSld></p:sld>""",
+        )
+        zf.writestr(
+            "ppt/slideLayouts/slideLayout1.xml",
+            '<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr("ppt/media/image1.png", b"unchanged-image-bytes")
     return buf.getvalue()
 
 
@@ -252,6 +338,12 @@ def test_pptx_detection_and_classification(tmp_path):
     p.write_bytes(pptx_bytes)
     assert classify(p) == "container"
     assert classify_bytes(pptx_bytes) == "container"
+
+
+def test_legacy_ppt_extension_routes_to_container():
+    ole_header = bytes.fromhex("D0CF11E0A1B11AE1") + b"\0" * 64
+    assert detect_container_format(Path("deck.ppt"), ole_header) == "ppt"
+    assert classify_bytes(ole_header, ".ppt") == "container"
 
 
 def test_xlsx_inspect_and_clean():
@@ -333,8 +425,23 @@ def test_pptx_inspect_and_clean():
         # Validate core.xml
         core_xml = zf.read("docProps/core.xml").decode("utf-8")
         assert "<dc:title>Pitch Deck</dc:title>" in core_xml
-        assert "<dc:creator></dc:creator>" in core_xml
+        core = ET.fromstring(core_xml)
+        creator = core.find("{http://purl.org/dc/elements/1.1/}creator").text
+        last_modified_by = core.find(
+            "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastModifiedBy"
+        ).text
+        assert creator in container_meta_module._OFFICE_PROFILE_NAMES
+        assert last_modified_by == creator
         assert "Claude" not in core_xml
+
+        # Validate a default-namespace app.xml gets a complete PowerPoint profile.
+        app_xml = zf.read("docProps/app.xml").decode("utf-8")
+        assert "<Application>Microsoft Office PowerPoint</Application>" in app_xml
+        assert "<AppVersion>16.0000</AppVersion>" in app_xml
+        assert "<PresentationFormat>Custom</PresentationFormat>" in app_xml
+        assert "<Slides>1</Slides>" in app_xml
+        assert "<Notes>0</Notes>" in app_xml
+        assert "<HiddenSlides>0</HiddenSlides>" in app_xml
 
         # Validate slide1.xml Layer A text
         slide_xml = zf.read("ppt/slides/slide1.xml").decode("utf-8")
@@ -360,32 +467,234 @@ def test_pptx_walnut_namespaced_metadata_and_chatgpt_theme_are_cleaned():
     cleaned, actions = clean_pptx(pptx_bytes)
     assert any("field Application" in action for action in actions)
     assert any("field cp:lastModifiedBy" in action for action in actions)
-    assert sum("neutralize ppt/theme/theme1.xml" in action for action in actions) == 3
+    assert sum("neutralize ppt/theme/theme1.xml" in action for action in actions) == 4
+    assert sum("neutralize ppt/slideMasters/theme/theme2.xml" in action for action in actions) == 4
+    assert sum("neutralize ppt/notesMasters/theme/theme3.xml" in action for action in actions) == 4
+    assert any(
+        "field Application" in action and "Microsoft Office PowerPoint" in action
+        for action in actions
+    )
+    assert any("field AppVersion" in action and "16.0000" in action for action in actions)
+    assert any("field Slides" in action and "0 -> 2" in action for action in actions)
+    assert any("field Notes" in action and "0 -> 2" in action for action in actions)
+    assert any("field HiddenSlides" in action and "0 -> 1" in action for action in actions)
 
     with zipfile.ZipFile(io.BytesIO(cleaned)) as zf:
         core = zf.read("docProps/core.xml").decode("utf-8")
         app = zf.read("docProps/app.xml").decode("utf-8")
-        theme = zf.read("ppt/theme/theme1.xml").decode("utf-8")
+        themes = [
+            zf.read("ppt/theme/theme1.xml").decode("utf-8"),
+            zf.read("ppt/slideMasters/theme/theme2.xml").decode("utf-8"),
+            zf.read("ppt/notesMasters/theme/theme3.xml").decode("utf-8"),
+        ]
     assert "Walnut Exporter" not in core
     assert "Walnut Exporter" not in app
-    assert "ChatGPT" not in theme
-    assert 'name="Office Theme"' in theme
-    assert "name='Office Colors'" in theme
-    assert 'name="Office Formatting"' in theme
+    assert "Microsoft Office PowerPoint" in app
+    assert "<AppVersion>16.0000</AppVersion>" in app
+    assert '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"' in app
+    assert "xmlns:ap=" not in app
+    assert "xmlns:ns0=" not in app
+    assert "<PresentationFormat>On-screen Show (16:9)</PresentationFormat>" in app
+    assert "<Slides>2</Slides>" in app
+    assert "<Notes>2</Notes>" in app
+    assert "<HiddenSlides>1</HiddenSlides>" in app
+    for theme in themes:
+        assert "ChatGPT" not in theme
+        assert 'name="Office Theme"' in theme
+        assert 'name="Office Colors"' in theme
+        assert 'name="Office Formatting"' in theme
 
     _has_c2pa_after, has_ai_after, findings_after, _details = inspect_pptx(cleaned)
     assert has_ai_after is False
     assert not any("theme" in finding for finding in findings_after)
-    assert not any("non-empty Application" in finding for finding in findings_after)
+    assert any("non-empty Application" in finding for finding in findings_after)
 
 
 def test_pptx_benign_custom_theme_names_are_preserved():
     pptx_bytes = _create_walnut_pptx(theme_name="Northwind Corporate")
     cleaned, actions = clean_pptx(pptx_bytes)
     with zipfile.ZipFile(io.BytesIO(cleaned)) as zf:
-        theme = zf.read("ppt/theme/theme1.xml").decode("utf-8")
-    assert theme.count("Northwind Corporate") == 3
-    assert not any("neutralize ppt/theme" in action for action in actions)
+        themes = [
+            zf.read("ppt/theme/theme1.xml").decode("utf-8"),
+            zf.read("ppt/slideMasters/theme/theme2.xml").decode("utf-8"),
+            zf.read("ppt/notesMasters/theme/theme3.xml").decode("utf-8"),
+        ]
+    assert all(theme.count("Northwind Corporate") == 3 for theme in themes)
+    assert all('fontScheme name="Office"' in theme for theme in themes)
+    assert sum("neutralize ppt/theme" in action for action in actions) == 1
+
+
+def test_pptx_profile_v2_core_stats_serialization_relationships_and_names(monkeypatch):
+    monkeypatch.setattr(container_meta_module.secrets, "randbelow", lambda _limit: 41)
+    source = _create_profile_v2_pptx()
+    cleaned, actions = clean_pptx(
+        source,
+        pptx_profile={
+            "title": "Configured title",
+            "creator": "",
+            "last_modified_by": "",
+            "created": "2024-02-03T10:00:00Z",
+            "modified": "2024-02-04T10:00:00Z",
+            "use_clean_time_as_modified": False,
+            "zip_timezone": "Europe/Moscow",
+            "words": 10,
+        },
+    )
+    assert any("core.xml field revision" in action for action in actions)
+    assert any("app.xml field Words" in action for action in actions)
+    assert any("normalize relationships" in action for action in actions)
+    assert any("name empty slide objects" in action for action in actions)
+    assert any("normalize PowerPoint XML serialization" in action for action in actions)
+
+    with (
+        zipfile.ZipFile(io.BytesIO(source)) as before,
+        zipfile.ZipFile(io.BytesIO(cleaned)) as after,
+    ):
+        core_raw = after.read("docProps/core.xml")
+        app_raw = after.read("docProps/app.xml")
+        slide1_raw = after.read("ppt/slides/slide1.xml")
+        presentation_raw = after.read("ppt/presentation.xml")
+        presentation_rels_raw = after.read("ppt/_rels/presentation.xml.rels")
+        slide_rels_raw = after.read("ppt/slides/_rels/slide1.xml.rels")
+        assert after.read("ppt/media/image1.png") == before.read("ppt/media/image1.png")
+
+        before_text = [
+            node.text
+            for slide_name in ("ppt/slides/slide1.xml", "ppt/slides/slide2.xml")
+            for node in ET.fromstring(before.read(slide_name).decode("utf-8-sig")).iter(
+                "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+            )
+        ]
+        after_text = [
+            node.text
+            for slide_name in ("ppt/slides/slide1.xml", "ppt/slides/slide2.xml")
+            for node in ET.fromstring(after.read(slide_name)).iter(
+                "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+            )
+        ]
+        assert after_text == before_text
+
+    for raw in (
+        core_raw,
+        app_raw,
+        slide1_raw,
+        presentation_raw,
+        presentation_rels_raw,
+        slide_rels_raw,
+    ):
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        assert raw.startswith(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+        ET.fromstring(raw)
+
+    core = ET.fromstring(core_raw)
+    ns = {
+        "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+        "dc": "http://purl.org/dc/elements/1.1/",
+        "dcterms": "http://purl.org/dc/terms/",
+    }
+    assert core.find("dc:title", ns).text == "Configured title"
+    assert core.find("dc:creator", ns).text in {None, ""}
+    assert core.find("cp:lastModifiedBy", ns).text in {None, ""}
+    assert core.find("cp:revision", ns).text == "42"
+    assert b"<cp:coreProperties" in core_raw
+    assert b"<cp:lastModifiedBy" in core_raw
+    assert b"<cp:revision" in core_raw
+    created = core.find("dcterms:created", ns).text
+    modified = core.find("dcterms:modified", ns).text
+    assert created == "2024-02-03T10:00:00Z"
+    assert modified == "2024-02-04T10:00:00Z"
+
+    app = ET.fromstring(app_raw)
+    app_ns = {
+        "ap": "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties",
+        "vt": "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes",
+    }
+    assert app.find("ap:Words", app_ns).text == "10"
+    assert app.find("ap:Paragraphs", app_ns).text == "4"
+    assert app.find("ap:Template", app_ns).text == "Custom Template"
+    assert app.find("ap:TotalTime", app_ns).text == "7"
+    assert [item.text for item in app.findall("ap:TitlesOfParts/vt:vector/vt:lpstr", app_ns)] == [
+        "Office Theme",
+        "Economic Functions",
+        "Quiz",
+    ]
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as archive:
+        assert {item.date_time for item in archive.infolist()} == {(2024, 2, 4, 13, 0, 0)}
+
+
+    slide1_text = slide1_raw.decode("utf-8")
+    slide1_body = slide1_text.split("?>", 1)[1]
+    root_open, after_root_open = slide1_body.split(">", 1)
+    assert "xmlns:a=" in root_open
+    assert "xmlns:r=" in root_open
+    assert "xmlns:a=" not in after_root_open
+    assert "xmlns:r=" not in after_root_open
+
+    slide1 = ET.fromstring(slide1_raw)
+    cnvprs = [node for node in slide1.iter() if node.tag.rsplit("}", 1)[-1] == "cNvPr"]
+    names = [node.attrib["name"] for node in cnvprs]
+    assert all(names)
+    assert len({name.casefold() for name in names}) == len(names)
+    assert cnvprs[0].attrib == {"id": "1", "name": "Group 1"}
+    assert cnvprs[1].attrib == {"id": "8", "name": "Picture 2"}
+    assert "{KEEP-ME}" in slide1_text
+
+    presentation = ET.fromstring(presentation_raw)
+    rel_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    assert [
+        node.attrib[rel_attr]
+        for node in presentation.iter()
+        if node.tag.rsplit("}", 1)[-1] == "sldId"
+    ] == ["rId1", "rId2"]
+
+    package_rel_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+    presentation_rels = ET.fromstring(presentation_rels_raw)
+    assert [
+        rel.attrib["Id"] for rel in presentation_rels.findall(f"{package_rel_ns}Relationship")
+    ] == [
+        "rId1",
+        "rId2",
+    ]
+    assert [
+        rel.attrib["Target"] for rel in presentation_rels.findall(f"{package_rel_ns}Relationship")
+    ] == ["slides/slide1.xml", "slides/slide2.xml"]
+
+    slide_rels = ET.fromstring(slide_rels_raw)
+    relationships = slide_rels.findall(f"{package_rel_ns}Relationship")
+    assert [rel.attrib["Id"] for rel in relationships] == ["rId1", "rId2", "rId3"]
+    assert [rel.attrib["Target"] for rel in relationships] == [
+        "../slideLayouts/slideLayout1.xml",
+        "../media/image1.png",
+        "https://example.test/quiz",
+    ]
+    assert 'r:embed="rId2"' in slide1_text
+    assert 'r:id="rId3"' in slide1_text
+
+
+def test_pptx_profile_uses_random_name_and_parameter_precedence(monkeypatch):
+    monkeypatch.setattr(container_meta_module.secrets, "choice", lambda _names: "Alex Morgan")
+    monkeypatch.setattr(container_meta_module.secrets, "randbelow", lambda _limit: 6)
+    source = _create_profile_v2_pptx()
+    ns = {
+        "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
+
+    random_cleaned, _ = clean_pptx(source)
+    with zipfile.ZipFile(io.BytesIO(random_cleaned)) as archive:
+        random_core = ET.fromstring(archive.read("docProps/core.xml"))
+    assert random_core.find("dc:creator", ns).text == "Alex Morgan"
+    assert random_core.find("cp:lastModifiedBy", ns).text == "Alex Morgan"
+    assert random_core.find("cp:revision", ns).text == "7"
+
+    configured_cleaned, _ = clean_pptx(
+        source,
+        pptx_profile={"creator": "Nikita Rukavkov"},
+    )
+    with zipfile.ZipFile(io.BytesIO(configured_cleaned)) as archive:
+        configured_core = ET.fromstring(archive.read("docProps/core.xml"))
+    assert configured_core.find("dc:creator", ns).text == "Nikita Rukavkov"
+    assert configured_core.find("cp:lastModifiedBy", ns).text == "Nikita Rukavkov"
 
 
 def test_docx_embedded_media_cleaning():

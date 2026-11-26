@@ -33,6 +33,8 @@ ARG C2PATOOL_VERSION
 ARG C2PATOOL_SHA256
 ARG VERSION
 
+ENV WATERMARKS_OFFICE_TIMEZONE=Europe/Moscow
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -41,7 +43,9 @@ RUN apt-get update \
         ghostscript \
         libarchive-zip-perl \
         libimage-exiftool-perl \
+        libreoffice-impress \
         passwd \
+        python3-uno \
         qpdf \
     && rm -rf /var/lib/apt/lists/*
 

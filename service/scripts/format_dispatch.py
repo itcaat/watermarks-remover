@@ -42,6 +42,7 @@ CONTAINER_EXTS = {
     ".docx",
     ".xlsx",
     ".pptx",
+    ".ppt",
     ".odt",
     ".epub",
     ".html",

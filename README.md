@@ -1044,7 +1044,8 @@ Layer B makes sense when you specifically want the premium model's **thinking an
 | TIFF (classic + BigTIFF) | IFD tags: XMP, EXIF, GPS, IPTC, MakerNote | Drop tags, zero payloads, keep strips |
 | SVG | `<metadata>`, XMP | Strip blocks |
 | PDF | Byte/XMP + optional tools | **exiftool** then **qpdf**, then **ghostscript** for metadata inside embedded images; each missing tool degrades a different layer (document strip, structural rewrite, embedded images) |
-| DOCX / XLSX / PPTX | docProps / customXml / Office web-extension properties and references | Scrub props, drop customXml and webextensions parts, remove their content-type overrides and dangling relationships; refuse cleaning while an Office owner file is present |
+| DOCX / XLSX / PPTX | docProps / customXml / Office web-extension properties and references | Scrub props, drop customXml and webextensions parts, remove their content-type overrides and dangling relationships; PPTX also writes a coherent PowerPoint profile, real text statistics, canonical XML/relationships, and neutral object names; refuse cleaning while an Office owner file is present |
+| PPT (PowerPoint 97–2003) | OLE document properties | Inspect with ExifTool and rewrite title/author/revision/date properties through LibreOffice UNO; the binary container is rewritten and is not byte-preserving |
 | EPUB | OPF metadata, XHTML meta/JSON-LD, embedded media | Scrub OPF, strip XHTML meta, clean media + Layer A (skips encrypted parts) |
 | ODT | meta.xml | Drop generator / AI-ish meta |
 | HTML | meta, JSON-LD, data-ai*, `<!-- -->` comments naming an AI tool or marked AI-generated / C2PA / content credential | Strip tags/attrs/comments |
@@ -1335,9 +1336,11 @@ v0.7.0 brings the Layer B statistical-mark rewrite into the `/clean` service its
 
 ### Unreleased
 
+- **PPTX PowerPoint profile v3**: normalize `core.xml` title/author/revision/date fields with `modified >= created` and explicit `cp:` prefixes; infer a title when the source only says `Presentation`; honor configured author/editor names or choose one random local profile name; increment the existing revision by a random 1–100; align every ZIP member timestamp with `modified` in the configured local timezone; normalize blank theme font schemes to `Office`; compute `Words` (with an optional explicit override), all PowerPoint paragraph records, object-backed slide titles, heading pairs, template and a non-zero content-based editing-time estimate; serialize `app.xml` with PowerPoint's default namespace; render a real first-slide thumbnail when LibreOffice and Ghostscript are available; renumber relationships to sequential `rId` values while updating every reference; and fill empty slide object names without changing IDs, geometry, creation IDs, or stacking order.
+- **Legacy PPT profile**: route `.ppt` as a supported container and normalize the equivalent binary document properties through LibreOffice UNO. This rewrites the PowerPoint 97–2003 container, so callers should run visual comparison for delivery-sensitive files.
 - **OOXML add-in metadata**: inspect Office web-extension vendor properties and references in DOCX, XLSX, and PPTX, then remove their package parts and dangling relationships; refuse cleaning while a matching Office owner file exists.
 - Pre-commit clean hook (`watermarks-remover-clean` / `clean_staged.py`): use content digests (`SHA-256`) and active action detection so clean files on disk are recognized without demanding infinite re-staging (#173)
-- **OOXML container preservation**: keep `<AppVersion>` intact in `docProps/app.xml` during DOCX, XLSX, and PPTX metadata cleaning to satisfy ECMA-376 schema constraints and avoid Microsoft Word/Office "unreadable content" errors (#283)
+- **OOXML container preservation**: keep `<AppVersion>` intact in DOCX/XLSX and normalize it to a schema-valid PowerPoint version in PPTX, avoiding Microsoft Word/Office "unreadable content" errors (#283)
 
 ### [v0.5.0](https://github.com/guillaumemeyer/watermarks-remover/releases/tag/v0.5.0) — service & Docker distribution, HTTP API, and verification harnesses
 

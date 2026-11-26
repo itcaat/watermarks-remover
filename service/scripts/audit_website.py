@@ -48,6 +48,7 @@ _EXT_FOR_KIND = {
     "tiff": ".tiff",
     "xlsx": ".xlsx",
     "pptx": ".pptx",
+    "ppt": ".ppt",
     "epub": ".epub",
     "mp4": ".mp4",
     "wav": ".wav",
@@ -143,6 +144,8 @@ def guess_kind(url: str, data: bytes, content_type: str | None = None) -> str:
         return "xlsx"
     if ct == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
         return "pptx"
+    if ct == "application/vnd.ms-powerpoint":
+        return "ppt"
     if ct == "application/epub+zip":
         return "epub"
     if ct in ("video/mp4", "video/quicktime", "audio/x-m4a", "audio/mp4"):
@@ -170,6 +173,7 @@ def guess_kind(url: str, data: bytes, content_type: str | None = None) -> str:
         (".docx", "docx"),
         (".xlsx", "xlsx"),
         (".pptx", "pptx"),
+        (".ppt", "ppt"),
         (".odt", "odt"),
         (".epub", "epub"),
         (".mp4", "mp4"),

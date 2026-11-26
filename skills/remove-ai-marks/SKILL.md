@@ -110,6 +110,15 @@ included in the report), and `strategy` (text: an ordered `tactic@intensity`
 list such as `"paraphrase@0.8,mlm@0.2"` that runs the Layer B rewrite after
 Layer A; when omitted the default from `config/clean_strategy.json` is used,
 and `/clean` returns 400 if a step's backend/model isn't configured).
+PPTX/PPT core defaults are configurable with `pptx_title`, `pptx_creator`,
+`pptx_last_modified_by`, `pptx_created`, `pptx_modified`, and
+`pptx_use_clean_time_as_modified`; `pptx_generate_thumbnail` controls rendering
+of the first-slide preview and defaults to true; `pptx_zip_timezone` controls
+the local ZIP timestamps; and `pptx_words` explicitly overrides the computed
+word count when a trusted PowerPoint count is available. A passed author/editor value has priority;
+otherwise one random human profile name is used for both fields. Each clean
+increments the existing revision by a random value from 1 through 100. An
+omitted creation date is never invented.
 
 **Inspect first** (decide, don't guess):
 
@@ -128,6 +137,15 @@ curl -s -X POST "${AUTH_HEADER[@]}" "$WM/clean" -H 'Content-Type: application/js
 Decode the returned `cleaned` base64 into the output file (`*.cleaned.*` by
 default unless the user asked in-place) and summarize `report` honestly.
 
+For PPTX, the deterministic clean replaces known AI-generator labels in all
+document/master/notes theme parts; normalizes `core.xml` dates/revision and the
+extended PowerPoint profile; aligns ZIP timestamps with `modified`; computes
+text/slide statistics and non-zero editing time; uses PowerPoint-style app.xml;
+renders a first-slide thumbnail when the local tools are available; canonicalizes
+XML and relationships; and fills blank object names without changing object IDs or
+geometry. Legacy `.ppt` uses LibreOffice UNO for equivalent document properties
+and rewrites the binary container, so visually compare delivery-sensitive PPTs.
+
 (On Windows agents, build base64 with
 `[Convert]::ToBase64String([IO.File]::ReadAllBytes("notes.md"))`.)
 
@@ -145,7 +163,7 @@ Intended for **your own** content (privacy, hygiene, research). Do not market re
 | `.txt` / code | text Layer A (+ formatter for code) |
 | `.md` / `.html` / `.tex` / `.ltx` | container clean (frontmatter/meta or `\hypersetup`/`\pdfinfo` + comment provenance) + Layer A; Layer B to the prose via a `/clean` text pass or the agent rewrite model |
 | `.png` / `.jpg` / `.jpeg` / `.webp` / `.avif` / `.heic` / `.bmp` / `.gif` / `.tiff` | image metadata strip |
-| `.svg` / `.pdf` / `.docx` / `.xlsx` / `.pptx` / `.epub` / `.odt` | container metadata strip |
+| `.svg` / `.pdf` / `.docx` / `.xlsx` / `.pptx` / `.ppt` / `.epub` / `.odt` | container metadata strip |
 | Directory / website | aggregate audit via the service CLIs (see below) |
 
 The service routes by filename extension first, then by magic bytes, so you

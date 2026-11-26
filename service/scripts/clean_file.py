@@ -113,7 +113,7 @@ def main() -> int:
     container_fmt = None
     if kind == "container":
         container_fmt = detect_container_format(args.path, args.path.read_bytes())
-        if container_fmt in {"docx", "xlsx", "pptx"}:
+        if container_fmt in {"docx", "xlsx", "pptx", "ppt"}:
             owner_file = office_owner_file(args.path)
             if owner_file is not None:
                 eprint(
