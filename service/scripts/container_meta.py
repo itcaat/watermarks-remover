@@ -66,16 +66,7 @@ from image_meta import (
 # str.lower() expands U+0130 into two code points, shifting later matches.
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
-_OFFICE_PROFILE_NAMES = (
-    "Alex Morgan",
-    "Daniel Carter",
-    "Emma Collins",
-    "James Walker",
-    "Laura Bennett",
-    "Michael Turner",
-    "Olivia Parker",
-    "Sophie Anderson",
-)
+_DEFAULT_OFFICE_AUTHOR = "Nikita Rukavkov"
 
 
 def _resolve_office_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
@@ -83,7 +74,7 @@ def _resolve_office_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
     resolved = dict(profile or {})
     creator = resolved.get("creator")
     if creator is None:
-        creator = secrets.choice(_OFFICE_PROFILE_NAMES)
+        creator = _DEFAULT_OFFICE_AUTHOR
     resolved["creator"] = creator
     if resolved.get("last_modified_by") is None:
         resolved["last_modified_by"] = creator

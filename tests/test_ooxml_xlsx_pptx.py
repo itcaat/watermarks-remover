@@ -433,7 +433,7 @@ def test_pptx_inspect_and_clean():
         last_modified_by = core.find(
             "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastModifiedBy"
         ).text
-        assert creator in container_meta_module._OFFICE_PROFILE_NAMES
+        assert creator == "Nikita Rukavkov"
         assert last_modified_by == creator
         assert "Claude" not in core_xml
 
@@ -674,8 +674,7 @@ def test_pptx_profile_v2_core_stats_serialization_relationships_and_names(monkey
     assert 'r:id="rId3"' in slide1_text
 
 
-def test_pptx_profile_uses_random_name_and_parameter_precedence(monkeypatch):
-    monkeypatch.setattr(container_meta_module.secrets, "choice", lambda _names: "Alex Morgan")
+def test_pptx_profile_uses_default_author_and_parameter_precedence(monkeypatch):
     monkeypatch.setattr(container_meta_module.secrets, "randbelow", lambda _limit: 6)
     source = _create_profile_v2_pptx()
     ns = {
@@ -683,21 +682,21 @@ def test_pptx_profile_uses_random_name_and_parameter_precedence(monkeypatch):
         "dc": "http://purl.org/dc/elements/1.1/",
     }
 
-    random_cleaned, _ = clean_pptx(source)
-    with zipfile.ZipFile(io.BytesIO(random_cleaned)) as archive:
-        random_core = ET.fromstring(archive.read("docProps/core.xml"))
-    assert random_core.find("dc:creator", ns).text == "Alex Morgan"
-    assert random_core.find("cp:lastModifiedBy", ns).text == "Alex Morgan"
-    assert random_core.find("cp:revision", ns).text == "7"
+    default_cleaned, _ = clean_pptx(source)
+    with zipfile.ZipFile(io.BytesIO(default_cleaned)) as archive:
+        default_core = ET.fromstring(archive.read("docProps/core.xml"))
+    assert default_core.find("dc:creator", ns).text == "Nikita Rukavkov"
+    assert default_core.find("cp:lastModifiedBy", ns).text == "Nikita Rukavkov"
+    assert default_core.find("cp:revision", ns).text == "7"
 
     configured_cleaned, _ = clean_pptx(
         source,
-        pptx_profile={"creator": "Nikita Rukavkov"},
+        pptx_profile={"creator": "Alex Morgan", "last_modified_by": "Sophie Anderson"},
     )
     with zipfile.ZipFile(io.BytesIO(configured_cleaned)) as archive:
         configured_core = ET.fromstring(archive.read("docProps/core.xml"))
-    assert configured_core.find("dc:creator", ns).text == "Nikita Rukavkov"
-    assert configured_core.find("cp:lastModifiedBy", ns).text == "Nikita Rukavkov"
+    assert configured_core.find("dc:creator", ns).text == "Alex Morgan"
+    assert configured_core.find("cp:lastModifiedBy", ns).text == "Sophie Anderson"
 
 
 @pytest.mark.parametrize(
