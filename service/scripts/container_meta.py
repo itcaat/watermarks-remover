@@ -22,7 +22,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -66,16 +66,7 @@ from image_meta import (
 # str.lower() expands U+0130 into two code points, shifting later matches.
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
-_OFFICE_PROFILE_NAMES = (
-    "Alex Morgan",
-    "Daniel Carter",
-    "Emma Collins",
-    "James Walker",
-    "Laura Bennett",
-    "Michael Turner",
-    "Olivia Parker",
-    "Sophie Anderson",
-)
+_DEFAULT_OFFICE_AUTHOR = "Nikita Rukavkov"
 
 
 def _resolve_office_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
@@ -83,7 +74,7 @@ def _resolve_office_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
     resolved = dict(profile or {})
     creator = resolved.get("creator")
     if creator is None:
-        creator = secrets.choice(_OFFICE_PROFILE_NAMES)
+        creator = _DEFAULT_OFFICE_AUTHOR
     resolved["creator"] = creator
     if resolved.get("last_modified_by") is None:
         resolved["last_modified_by"] = creator
@@ -2715,7 +2706,7 @@ def _normalize_pptx_core_properties(
     clean_time: datetime | None = None,
     revision_increment: int = 1,
 ) -> tuple[bytes, list[tuple[str, str, str]]]:
-    """Normalize PowerPoint core properties without inventing creation dates."""
+    """Default creation to one week before the final modification timestamp."""
     root = _parse_ooxml_xml(raw)
     if root is None:
         return raw, []
@@ -2742,32 +2733,12 @@ def _normalize_pptx_core_properties(
     if changed:
         changes.append(("revision", old_value, new_revision))
 
-    created_element = _find_child(root, _DCTERMS_NS, "created")
-    existing_created = (created_element.text or "").strip() if created_element is not None else ""
+    created_dt = None
     if created is not None:
-        configured_created = _parse_w3cdtf(created)
-        if configured_created is None:
+        created_dt = _parse_w3cdtf(created)
+        if created_dt is None:
             raise ValueError("pptx_created must be an ISO-8601/W3CDTF timestamp")
-        canonical_created = _format_w3cdtf(configured_created)
-        old_value, changed = _set_child_text(root, _DCTERMS_NS, "created", canonical_created)
-        if changed:
-            changes.append(("created", old_value, canonical_created))
-        created_element = _find_child(root, _DCTERMS_NS, "created")
-        existing_created = canonical_created
-    elif existing_created:
-        parsed_created = _parse_w3cdtf(existing_created)
-        if parsed_created is not None:
-            canonical_created = _format_w3cdtf(parsed_created)
-            old_value, changed = _set_child_text(
-                root, _DCTERMS_NS, "created", canonical_created
-            )
-            if changed:
-                changes.append(("created", old_value, canonical_created))
-            existing_created = canonical_created
-    if created_element is not None:
-        created_element.set(f"{{{_XSI_NS}}}type", "dcterms:W3CDTF")
 
-    created_dt = _parse_w3cdtf(existing_created)
     modified_element = _find_child(root, _DCTERMS_NS, "modified")
     existing_modified = (
         (modified_element.text or "").strip() if modified_element is not None else ""
@@ -2777,32 +2748,28 @@ def _normalize_pptx_core_properties(
         configured_modified = _parse_w3cdtf(modified)
         if configured_modified is None:
             raise ValueError("pptx_modified must be an ISO-8601/W3CDTF timestamp")
-        desired_modified = _format_w3cdtf(configured_modified)
         modified_dt = configured_modified
     elif use_clean_time_as_modified:
-        now = (clean_time or datetime.now(UTC)).astimezone(UTC)
-        if created_dt is not None and now < created_dt:
-            now = created_dt
-        desired_modified = _format_w3cdtf(now)
-        modified_dt = now
-    elif created_dt is not None and (modified_dt is None or modified_dt < created_dt):
-        desired_modified = _format_w3cdtf(created_dt)
-        modified_dt = created_dt
-    else:
-        desired_modified = existing_modified
+        modified_dt = (clean_time or datetime.now(UTC)).astimezone(UTC)
+    elif modified_dt is None:
+        modified_dt = created_dt or (clean_time or datetime.now(UTC)).astimezone(UTC)
 
     if created_dt is not None and modified_dt is not None and modified_dt < created_dt:
         if modified is not None:
             raise ValueError("pptx_modified must not be earlier than pptx_created")
-        desired_modified = _format_w3cdtf(created_dt)
+        modified_dt = created_dt
 
-    if desired_modified:
-        old_value, changed = _set_child_text(root, _DCTERMS_NS, "modified", desired_modified)
+    if created_dt is None:
+        created_dt = modified_dt - timedelta(days=7)
+
+    for field_name, timestamp in (("created", created_dt), ("modified", modified_dt)):
+        value = _format_w3cdtf(timestamp)
+        old_value, changed = _set_child_text(root, _DCTERMS_NS, field_name, value)
         if changed:
-            changes.append(("modified", old_value, desired_modified))
-        modified_element = _find_child(root, _DCTERMS_NS, "modified")
-        if modified_element is not None:
-            modified_element.set(f"{{{_XSI_NS}}}type", "dcterms:W3CDTF")
+            changes.append((field_name, old_value, value))
+        element = _find_child(root, _DCTERMS_NS, field_name)
+        if element is not None:
+            element.set(f"{{{_XSI_NS}}}type", "dcterms:W3CDTF")
 
     if not changes:
         return raw, changes

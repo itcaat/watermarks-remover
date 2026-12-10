@@ -7,8 +7,11 @@ from __future__ import annotations
 import io
 import sys
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "service" / "scripts"
@@ -430,7 +433,7 @@ def test_pptx_inspect_and_clean():
         last_modified_by = core.find(
             "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastModifiedBy"
         ).text
-        assert creator in container_meta_module._OFFICE_PROFILE_NAMES
+        assert creator == "Nikita Rukavkov"
         assert last_modified_by == creator
         assert "Claude" not in core_xml
 
@@ -671,8 +674,7 @@ def test_pptx_profile_v2_core_stats_serialization_relationships_and_names(monkey
     assert 'r:id="rId3"' in slide1_text
 
 
-def test_pptx_profile_uses_random_name_and_parameter_precedence(monkeypatch):
-    monkeypatch.setattr(container_meta_module.secrets, "choice", lambda _names: "Alex Morgan")
+def test_pptx_profile_uses_default_author_and_parameter_precedence(monkeypatch):
     monkeypatch.setattr(container_meta_module.secrets, "randbelow", lambda _limit: 6)
     source = _create_profile_v2_pptx()
     ns = {
@@ -680,21 +682,90 @@ def test_pptx_profile_uses_random_name_and_parameter_precedence(monkeypatch):
         "dc": "http://purl.org/dc/elements/1.1/",
     }
 
-    random_cleaned, _ = clean_pptx(source)
-    with zipfile.ZipFile(io.BytesIO(random_cleaned)) as archive:
-        random_core = ET.fromstring(archive.read("docProps/core.xml"))
-    assert random_core.find("dc:creator", ns).text == "Alex Morgan"
-    assert random_core.find("cp:lastModifiedBy", ns).text == "Alex Morgan"
-    assert random_core.find("cp:revision", ns).text == "7"
+    default_cleaned, _ = clean_pptx(source)
+    with zipfile.ZipFile(io.BytesIO(default_cleaned)) as archive:
+        default_core = ET.fromstring(archive.read("docProps/core.xml"))
+    assert default_core.find("dc:creator", ns).text == "Nikita Rukavkov"
+    assert default_core.find("cp:lastModifiedBy", ns).text == "Nikita Rukavkov"
+    assert default_core.find("cp:revision", ns).text == "7"
 
     configured_cleaned, _ = clean_pptx(
         source,
-        pptx_profile={"creator": "Nikita Rukavkov"},
+        pptx_profile={"creator": "Alex Morgan", "last_modified_by": "Sophie Anderson"},
     )
     with zipfile.ZipFile(io.BytesIO(configured_cleaned)) as archive:
         configured_core = ET.fromstring(archive.read("docProps/core.xml"))
-    assert configured_core.find("dc:creator", ns).text == "Nikita Rukavkov"
-    assert configured_core.find("cp:lastModifiedBy", ns).text == "Nikita Rukavkov"
+    assert configured_core.find("dc:creator", ns).text == "Alex Morgan"
+    assert configured_core.find("cp:lastModifiedBy", ns).text == "Sophie Anderson"
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_modified"),
+    [
+        ({"modified": "2026-01-03T02:15:00Z"}, "2026-01-03T02:15:00Z"),
+        ({"modified": "2026-01-03T05:15:00+03:00"}, "2026-01-03T02:15:00Z"),
+        ({"use_clean_time_as_modified": False}, "2024-02-02T10:00:00Z"),
+    ],
+)
+def test_pptx_creation_defaults_to_week_before_final_modification(profile, expected_modified):
+    cleaned, actions = clean_pptx(_create_profile_v2_pptx(), pptx_profile=profile)
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as archive:
+        core = ET.fromstring(archive.read("docProps/core.xml"))
+    ns = {"dcterms": "http://purl.org/dc/terms/"}
+    created = core.find("dcterms:created", ns)
+    modified = core.find("dcterms:modified", ns)
+    assert modified.text == expected_modified
+    interval = datetime.fromisoformat(modified.text) - datetime.fromisoformat(created.text)
+    assert interval == timedelta(days=7)
+    for element in (created, modified):
+        assert element.get("{http://www.w3.org/2001/XMLSchema-instance}type") == "dcterms:W3CDTF"
+    assert any("core.xml field created" in action for action in actions)
+
+
+@pytest.mark.parametrize(
+    "date_fields",
+    [
+        "",
+        "<dcterms:created>not-a-date</dcterms:created><dcterms:modified>invalid</dcterms:modified>",
+        "<dcterms:created>2099-01-01T00:00:00Z</dcterms:created>",
+    ],
+)
+@pytest.mark.parametrize("use_clean_time", [True, False])
+def test_pptx_missing_or_invalid_dates_use_clean_time(date_fields, use_clean_time):
+    raw = (
+        '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+        'xmlns:dcterms="http://purl.org/dc/terms/">'
+        f"{date_fields}</cp:coreProperties>"
+    ).encode()
+    fixed_time = datetime(2026, 1, 3, 2, 15, tzinfo=UTC)
+    normalized, _ = container_meta_module._normalize_pptx_core_properties(
+        raw, clean_time=fixed_time, use_clean_time_as_modified=use_clean_time
+    )
+    core = ET.fromstring(normalized)
+    ns = {"dcterms": "http://purl.org/dc/terms/"}
+    assert core.find("dcterms:modified", ns).text == "2026-01-03T02:15:00Z"
+    assert core.find("dcterms:created", ns).text == "2025-12-27T02:15:00Z"
+
+
+def test_pptx_default_modification_uses_current_clean_time():
+    before = datetime.now(UTC).replace(microsecond=0)
+    cleaned, _ = clean_pptx(_create_profile_v2_pptx())
+    after = datetime.now(UTC)
+    with zipfile.ZipFile(io.BytesIO(cleaned)) as archive:
+        core = ET.fromstring(archive.read("docProps/core.xml"))
+    ns = {"dcterms": "http://purl.org/dc/terms/"}
+    modified = datetime.fromisoformat(core.find("dcterms:modified", ns).text)
+    created = datetime.fromisoformat(core.find("dcterms:created", ns).text)
+    assert before <= modified <= after
+    assert modified - created == timedelta(days=7)
+
+
+def test_pptx_explicit_creation_still_rejects_earlier_explicit_modification():
+    with pytest.raises(ValueError, match="pptx_modified must not be earlier than pptx_created"):
+        clean_pptx(
+            _create_profile_v2_pptx(),
+            pptx_profile={"created": "2026-01-03T02:15:00Z", "modified": "2026-01-02T02:15:00Z"},
+        )
 
 
 def test_docx_embedded_media_cleaning():
